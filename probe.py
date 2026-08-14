@@ -9,6 +9,7 @@
     .venv/bin/python probe.py --live
 """
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -98,6 +99,14 @@ def probe_liveview(camera, report, outdir):
     lv = {}
     print("\n=== LiveView 实测 ===")
 
+    # 启动前先问相机为什么不能开 LV，避免只拿到无信息量的 -1
+    try:
+        pro = camera.get_config().get_child_by_name("liveviewprohibit").get_value()
+        lv["prohibit"] = pro
+        print(f"  禁止条件: {pro}")
+    except gp.GPhoto2Error:
+        pass
+
     cfg = camera.get_config()
     try:
         vf = cfg.get_child_by_name("viewfinder")
@@ -106,17 +115,21 @@ def probe_liveview(camera, report, outdir):
         time.sleep(1.0)
         print("  viewfinder=1 已下发（反光镜应已抬起）")
     except gp.GPhoto2Error as e:
-        print(f"  viewfinder 设置失败: {e}（capture_preview 可能仍会自动启动 LV）")
+        print(f"  viewfinder 设置失败: {e}")
+        print("  提示: 若 shutterspeed 为 Bulb/Time，LV 会被禁止，需先改为常规快门")
 
-    # 抓帧测速
-    frames, t0, sizes = 0, time.monotonic(), []
+    # 抓帧测速。以唯一帧计真实帧率：满速轮询时约 3/4 是重复帧
+    t0, sizes, hashes = time.monotonic(), [], []
     outdir.mkdir(exist_ok=True)
     try:
-        for i in range(15):
+        while time.monotonic() - t0 < 5.0:
             cf = camera.capture_preview()
-            data = memoryview(cf.get_data_and_size())
+            # CameraFile 必须存活到拷贝完成，否则读到已释放内存（见 HARDWARE_FINDINGS 3.2）
+            data = bytes(cf.get_data_and_size())
+            del cf
             sizes.append(len(data))
-            if i == 0:
+            hashes.append(hashlib.md5(data).hexdigest())
+            if len(sizes) == 1:
                 p = outdir / "frame_x1.jpg"
                 p.write_bytes(data)
                 try:
@@ -126,11 +139,15 @@ def probe_liveview(camera, report, outdir):
                         print(f"  分辨率: {im.width}x{im.height}")
                 except Exception:
                     pass
-            frames += 1
         dt = time.monotonic() - t0
-        lv["fps"] = round(frames / dt, 1)
+        uniq = len(set(hashes))
+        lv["calls_per_sec"] = round(len(hashes) / dt, 1)
+        lv["fps"] = round(uniq / dt, 1)
+        lv["dup_ratio"] = round(1 - uniq / len(hashes), 2)
         lv["avg_frame_kb"] = round(sum(sizes) / len(sizes) / 1024, 1)
-        print(f"  帧率: {lv['fps']} fps, 平均帧 {lv['avg_frame_kb']} KB")
+        print(f"  调用速率: {lv['calls_per_sec']} calls/s")
+        print(f"  真实帧率: {lv['fps']} fps（重复帧占比 {lv['dup_ratio']:.0%}）")
+        print(f"  平均帧: {lv['avg_frame_kb']} KB")
     except gp.GPhoto2Error as e:
         lv["error"] = str(e)
         print(f"  抓帧失败: {e}")
@@ -144,18 +161,21 @@ def probe_liveview(camera, report, outdir):
         lv["zoom_current"] = z.get_value()
         print(f"  放大档位: {choices}")
 
-        for val in choices[1:3]:
+        for val in [c for c in choices if "Unknown" not in c][1:]:
             try:
-                z = camera.get_config().get_child_by_name("liveviewimagezoomratio")
-                z.set_value(val)
                 c2 = camera.get_config()
                 c2.get_child_by_name("liveviewimagezoomratio").set_value(val)
                 camera.set_config(c2)
-                time.sleep(0.8)
+                time.sleep(1.2)
+                for _ in range(5):          # 丢弃切档过渡帧
+                    cf = camera.capture_preview()
+                    del cf
                 cf = camera.capture_preview()
-                (outdir / f"frame_zoom_{val}.jpg").write_bytes(
-                    memoryview(cf.get_data_and_size()))
-                print(f"    档位 {val}: 已抓帧 frame_zoom_{val}.jpg")
+                data = bytes(cf.get_data_and_size())
+                del cf
+                fn = outdir / f"frame_zoom_{val.replace('%', 'pct').replace(' ', '_')}.jpg"
+                fn.write_bytes(data)
+                print(f"    档位 {val}: -> {fn.name}")
             except gp.GPhoto2Error as e:
                 print(f"    档位 {val} 失败: {e}")
 
