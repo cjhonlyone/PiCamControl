@@ -36,13 +36,11 @@
     <fieldset>
       <legend>放大对焦</legend>
       <div id="zoomRow" class="chips"></div>
+      <div class="steplab">对焦步长 <span id="stepCur" class="muted"></span></div>
+      <div id="stepRow" class="chips"></div>
       <div class="row focus-row">
-        <button data-step="-1000" class="fx">近 ⏪</button>
-        <button data-step="-200"  class="fx">近 ◀</button>
-        <button data-step="-50"   class="fx">近 ‹</button>
-        <button data-step="50"    class="fx">› 远</button>
-        <button data-step="200"   class="fx">▶ 远</button>
-        <button data-step="1000"  class="fx">⏩ 远</button>
+        <button class="fx" data-dir="-1">◀ 近</button>
+        <button class="fx" data-dir="1">远 ▶</button>
       </div>
       <div class="row">
         <button id="afBtn">自动对焦</button>

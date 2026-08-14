@@ -128,10 +128,11 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 .chips button { flex: 0 0 auto; min-height: 38px; font-size: 14px; }
 .chips button.active { background: #1e4b7a; border-color: var(--accent); }
 
-/* 三列：第一行三档「近」，第二行三档「远」，比 flex 换行整齐 */
-.focus-row { display: grid; grid-template-columns: repeat(3, 1fr); }
-.focus-row button { font-size: 13px; }
-@media (min-width: 560px) { .focus-row { grid-template-columns: repeat(6, 1fr); } }
+/* 只剩近/远两个键，长按连续步进时高亮 */
+.focus-row { display: grid; grid-template-columns: 1fr 1fr; }
+.focus-row button { font-size: 15px; touch-action: none; user-select: none; }
+.focus-row button.holding { background: var(--accent); border-color: var(--accent); }
+.steplab { font-size: 13px; color: var(--muted); margin: 4px 0; }
 
 .params { display: grid; gap: 8px; }
 .params .p {

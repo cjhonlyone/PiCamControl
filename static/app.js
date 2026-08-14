@@ -7,6 +7,7 @@ const el = {
   placeholder: $('placeholder'), tapmark: $('tapmark'), tapHint: $('tapHint'),
   lvBtn: $('lvBtn'), shotBtn: $('shotBtn'), zoomRow: $('zoomRow'),
   afBtn: $('afBtn'), focusHint: $('focusHint'), params: $('params'),
+  stepRow: $('stepRow'), stepCur: $('stepCur'),
   tlInterval: $('tlInterval'), tlCount: $('tlCount'), tlDelay: $('tlDelay'),
   tlStart: $('tlStart'), tlPause: $('tlPause'), tlAbort: $('tlAbort'),
   tlStatus: $('tlStatus'), lastShot: $('lastShot'),
@@ -161,12 +162,71 @@ function renderZoom() {
 
 // ---------- 对焦驱动 ----------
 
-document.querySelectorAll('button.fx').forEach((b) => {
-  b.onclick = () => guard(b, async () => {
-    const r = await post('/api/focus/manual', { steps: +b.dataset.step });
-    el.focusHint.textContent = `对焦步进 ${r.steps > 0 ? '+' : ''}${r.steps}`;
-  });
-});
+/** 实测 D7200：|steps| <= 6 一定被拒(-113)，7~9 只有一个方向能用，
+ *  >= 10 双向稳定。所以最小档位放 10，不要更小。见 HARDWARE_FINDINGS 3.12。 */
+const FOCUS_STEPS = [10, 25, 50, 200, 1000];
+let focusStep = 50;
+
+function renderStepRow() {
+  el.stepRow.innerHTML = '';
+  for (const s of FOCUS_STEPS) {
+    const b = document.createElement('button');
+    if (s === focusStep) b.classList.add('active');
+    b.textContent = s;
+    b.onclick = () => { focusStep = s; renderStepRow(); };
+    el.stepRow.appendChild(b);
+  }
+  el.stepCur.textContent = `每次 ${focusStep}`;
+}
+
+/** 按住不放就连续步进。每一步都等上一步回来，绝不并发压相机。
+ *  轻点 = 只走一步；按住超过 HOLD_DELAY 才开始重复，否则手一抖就冲过头
+ *  （实测不加节流是 28 步/秒，按住 3 秒就走完整个对焦行程）。 */
+const HOLD_DELAY = 350;
+const HOLD_RATE = 90;
+let holding = false;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function driveFocus(dir, btn) {
+  if (holding || busy) return;
+  holding = true;
+  busy = true;
+  btn.classList.add('holding');
+  let n = 0;
+  let total = 0;
+  try {
+    while (true) {
+      const r = await post('/api/focus/manual', { steps: dir * focusStep });
+      n += 1;
+      total += r.steps;
+      el.focusHint.textContent = `${dir < 0 ? '近' : '远'} ${focusStep} × ${n} = ${total}`;
+      banner(null);
+      if (!holding) break;
+      await sleep(n === 1 ? HOLD_DELAY : HOLD_RATE);
+      if (!holding) break;
+    }
+  } catch (e) {
+    // 撞到行程末端是正常的（-113），不该弹红条吓人，写进提示就行
+    if (n > 0 && /行程末端|拒绝该操作/.test(e.message)) {
+      el.focusHint.textContent = `已到对焦行程末端（走了 ${total}），请反向步进`;
+    } else {
+      banner(e.message, true);
+    }
+  } finally {
+    holding = false;
+    busy = false;
+    btn.classList.remove('holding');
+  }
+}
+
+for (const b of document.querySelectorAll('button.fx')) {
+  const dir = +b.dataset.dir;
+  b.addEventListener('pointerdown', (ev) => { ev.preventDefault(); driveFocus(dir, b); });
+  for (const evt of ['pointerup', 'pointercancel', 'pointerleave']) {
+    b.addEventListener(evt, () => { holding = false; });
+  }
+}
 
 el.afBtn.onclick = () => guard(el.afBtn, async () => {
   await post('/api/focus/auto');
@@ -396,6 +456,7 @@ async function poll() {
 }
 
 async function init() {
+  renderStepRow();
   try {
     caps = await api('/api/capabilities');
     renderZoom();

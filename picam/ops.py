@@ -247,6 +247,9 @@ def autofocus(worker: CameraWorker) -> dict[str, Any]:
 # 实测：manualfocusdrive 仅在此模式下可用
 MF_REQUIRED_AFFOCUS = "Single-servo AF"
 
+# 机身能接受的最小对焦步长（实测，见 HARDWARE_FINDINGS 3.12）
+MIN_FOCUS_STEP = 10
+
 
 def _ensure_mf_ready(cam: gp.Camera) -> None:
     """把 LV 对焦模式切到 MFDrive 唯一可用的档位。
@@ -281,7 +284,16 @@ def manual_focus(worker: CameraWorker, steps: int) -> dict[str, Any]:
 
     issue #135：连续下发相同值只有第一次生效，需 set_changed() 强制重发。
     真机验证：加上 set_changed 后连续两次下发相同的 100 均成功。
+
+    步长下限是机身定的：实测 |steps| <= 6 一定报 -113，7~9 只有一个方向能用，
+    >= 10 双向稳定（见 HARDWARE_FINDINGS 3.12）。小于 10 的直接挡掉，
+    否则用户会看到"已到行程末端"这种完全不对的提示。
     """
+    if steps == 0:
+        raise ValueError("步长不能为 0")
+    if abs(steps) < MIN_FOCUS_STEP:
+        raise ValueError(
+            f"步长 {steps} 太小，机身会拒绝。实测最小可用步长是 {MIN_FOCUS_STEP}。")
     def job(cam: gp.Camera) -> dict[str, Any]:
         _ensure_mf_ready(cam)
         cfg = cam.get_config()
