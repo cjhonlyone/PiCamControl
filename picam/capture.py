@@ -71,12 +71,24 @@ def capture(worker: CameraWorker, *, resume_lv: bool | None = None,
     try:
         def job(cam: gp.Camera) -> dict[str, Any]:
             path = cam.capture(gp.GP_CAPTURE_IMAGE)
-            return {"folder": path.folder, "name": path.name}
+            # RAW+JPEG 时 capture() 只回 JPG，RAW 兄弟文件不出现在返回值里，
+            # 也不会补发 FILE_ADDED 事件。用 file_get_info 去卡上确认要 18.8s
+            # （会触发整目录扫描），所以改为顺手读一下 imagequality 推断——
+            # 它就在同一次 get_config 里，几乎免费。
+            raw = False
+            try:
+                q = cam.get_config().get_child_by_name("imagequality").get_value()
+                raw = "NEF" in str(q).upper()
+            except gp.GPhoto2Error:
+                pass
+            return {"folder": path.folder, "name": path.name, "raw_pair": raw}
 
-        info = worker.submit(job, timeout=60.0)
+        info = worker.submit(job, timeout=90.0)
         result: dict[str, Any] = {
             "path": f"{info['folder']}/{info['name']}",
+            "folder": info["folder"],
             "name": info["name"],
+            "raw_pair": info["raw_pair"],
             "at": datetime.now().isoformat(timespec="seconds"),
         }
 
@@ -139,8 +151,9 @@ class Timelapse:
 
     MAX_SHOT_LOG = 500          # 只保留最近若干条，避免长跑吃内存
 
-    def __init__(self, worker: CameraWorker) -> None:
+    def __init__(self, worker: CameraWorker, gallery: Any = None) -> None:
         self._worker = worker
+        self._gallery = gallery
         self._cfg: TimelapseConfig | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -251,6 +264,10 @@ class Timelapse:
                 shot.path = r["path"]
                 s.taken = seq
                 s.last_error = None
+                if self._gallery is not None:
+                    self._gallery.add(r["folder"], r["name"], r["at"],
+                                      source="timelapse",
+                                      raw_pair=r.get("raw_pair", False))
             except Exception as e:      # noqa: BLE001
                 shot.error = str(e)
                 s.last_error = str(e)

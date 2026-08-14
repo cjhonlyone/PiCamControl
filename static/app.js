@@ -10,6 +10,10 @@ const el = {
   tlInterval: $('tlInterval'), tlCount: $('tlCount'), tlDelay: $('tlDelay'),
   tlStart: $('tlStart'), tlPause: $('tlPause'), tlAbort: $('tlAbort'),
   tlStatus: $('tlStatus'), lastShot: $('lastShot'),
+  gallery: $('gallery'), galCount: $('galCount'),
+  viewer: $('viewer'), vImg: $('vImg'), vTitle: $('vTitle'), vMeta: $('vMeta'),
+  vClose: $('vClose'), vPrev: $('vPrev'), vNext: $('vNext'),
+  vDownload: $('vDownload'), vLoading: $('vLoading'),
 };
 
 let caps = null;
@@ -184,6 +188,7 @@ el.shotBtn.onclick = () => guard(el.shotBtn, async () => {
     const s = document.createElement('div');
     s.innerHTML = `<b>${r.name}</b><br>${r.at}<br>已存相机 SD 卡`;
     el.lastShot.appendChild(s);
+    loadGallery();
   } finally {
     el.shotBtn.textContent = '拍照';
   }
@@ -253,11 +258,19 @@ el.tlAbort.onclick = () => guard(el.tlAbort, async () => {
   await post('/api/timelapse/abort');
 });
 
+let lastTakenSeen = 0;
+
 function renderTimelapse(t) {
   el.tlPause.disabled = !t.running;
   el.tlAbort.disabled = !t.running;
   el.tlStart.disabled = t.running;
   el.tlPause.textContent = t.paused ? '继续' : '暂停';
+
+  // 延时又拍了新的，刷一下相册（查看大图时不打断）
+  if (t.taken !== lastTakenSeen) {
+    lastTakenSeen = t.taken;
+    if (t.taken > 0 && viewerIdx < 0) loadGallery();
+  }
 
   if (!t.running && !t.taken) { el.tlStatus.textContent = '未运行'; return; }
   const pct = t.planned ? Math.round(t.taken / t.planned * 100) : 0;
@@ -271,6 +284,88 @@ function renderTimelapse(t) {
   if (t.last_error) html += `<br><span style="color:#ffb0a6">最近错误: ${t.last_error}</span>`;
   el.tlStatus.innerHTML = html;
 }
+
+// ---------- 相册 ----------
+
+let photos = [];
+let viewerIdx = -1;
+
+function shortTime(iso) {
+  return String(iso).replace('T', ' ').slice(5, 19);
+}
+
+async function loadGallery() {
+  const r = await api('/api/photos?limit=120');
+  photos = r.photos;
+  el.galCount.textContent = r.total ? `共 ${r.total} 张` : '';
+  el.gallery.innerHTML = '';
+  if (!photos.length) {
+    el.gallery.innerHTML = '<div class="empty">还没有照片。拍一张或跑个延时任务。</div>';
+    return;
+  }
+  photos.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.className = 'cell' + (p.has_raw ? ' raw' : '');
+    b.title = `${p.names.join(' + ')}\n${p.at}`;
+    const img = new Image();
+    img.loading = 'lazy';
+    img.src = `/api/photos/${p.seq}/thumb`;
+    img.alt = p.names[0];
+    b.appendChild(img);
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = p.source === 'timelapse' ? `延时 #${p.seq}` : `#${p.seq}`;
+    b.appendChild(tag);
+    b.onclick = () => openViewer(i);
+    el.gallery.appendChild(b);
+  });
+}
+
+function openViewer(i) {
+  if (i < 0 || i >= photos.length) return;
+  viewerIdx = i;
+  const p = photos[i];
+  el.viewer.classList.remove('hidden');
+  el.vImg.classList.remove('actual');
+  el.vImg.style.visibility = 'hidden';
+  el.vLoading.classList.remove('hidden');
+  el.vLoading.textContent = p.has_raw ? '抽取 RAW 内嵌预览…' : '载入全尺寸…';
+  el.vTitle.textContent = p.names.join(' + ');
+  el.vMeta.textContent = `${shortTime(p.at)} · ${i + 1}/${photos.length}`;
+  el.vDownload.href = `/api/photos/${p.seq}/original`;
+  el.vImg.src = `/api/photos/${p.seq}/preview`;
+  el.vPrev.disabled = i <= 0;
+  el.vNext.disabled = i >= photos.length - 1;
+  document.body.style.overflow = 'hidden';
+}
+
+function closeViewer() {
+  el.viewer.classList.add('hidden');
+  el.vImg.src = '';
+  viewerIdx = -1;
+  document.body.style.overflow = '';
+}
+
+el.vImg.onload = () => {
+  el.vLoading.classList.add('hidden');
+  el.vImg.style.visibility = 'visible';
+};
+el.vImg.onerror = () => {
+  if (viewerIdx >= 0) el.vLoading.textContent = '载入失败';
+};
+// 点图切 100%，看合焦细节
+el.vImg.onclick = () => el.vImg.classList.toggle('actual');
+
+el.vClose.onclick = closeViewer;
+el.vPrev.onclick = () => openViewer(viewerIdx - 1);
+el.vNext.onclick = () => openViewer(viewerIdx + 1);
+
+document.addEventListener('keydown', (e) => {
+  if (viewerIdx < 0) return;
+  if (e.key === 'Escape') closeViewer();
+  else if (e.key === 'ArrowLeft') openViewer(viewerIdx - 1);
+  else if (e.key === 'ArrowRight') openViewer(viewerIdx + 1);
+});
 
 // ---------- 轮询 ----------
 
@@ -305,6 +400,7 @@ async function init() {
     caps = await api('/api/capabilities');
     renderZoom();
     await loadParams();
+    await loadGallery();
   } catch (e) {
     banner(`初始化失败: ${e.message}`, true);
   }

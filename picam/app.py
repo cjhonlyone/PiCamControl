@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -12,7 +13,8 @@ from typing import Any
 
 import gphoto2 as gp
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (FileResponse, JSONResponse, Response,
+                               StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -20,6 +22,7 @@ from . import capture as cap
 from . import ops
 from .camera import CameraWorker
 from .capture import Timelapse, TimelapseConfig
+from .gallery import Gallery
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +30,8 @@ STATIC_DIR = "static"
 BOUNDARY = "picamframe"
 
 worker = CameraWorker()
-timelapse = Timelapse(worker)
+gallery = Gallery(worker)
+timelapse = Timelapse(worker, gallery)
 
 # 观看者计数：无人看时自动停 LV，省电减少机身发热
 _viewers = 0
@@ -240,10 +244,59 @@ async def do_capture() -> dict[str, Any]:
     await _run(cap.ensure_capture_target, worker)
     r = await _run(cap.capture, worker)
     thumb = r.pop("thumbnail", None)
+    photo = gallery.add(r["folder"], r["name"], r["at"], thumb=thumb,
+                        raw_pair=r.get("raw_pair", False))
+    r["key"] = photo.key
     if thumb:
-        import base64
         r["thumbnail_b64"] = base64.b64encode(thumb).decode()
     return r
+
+
+# ---------- 相册 ----------
+
+@app.get("/api/photos")
+async def list_photos(limit: int = 60, offset: int = 0) -> dict[str, Any]:
+    """本次会话拍的照片。不扫卡——扫一次要 19~34s 且会独占相机。"""
+    return gallery.list(limit=max(1, min(limit, 200)), offset=max(0, offset))
+
+
+def _photo_or_404(seq: int):
+    photo = gallery.get(seq)
+    if photo is None:
+        raise HTTPException(404, "相册里没有这张照片")
+    return photo
+
+
+@app.get("/api/photos/{seq}/thumb")
+async def photo_thumb(seq: int) -> Response:
+    photo = _photo_or_404(seq)
+    data = await _run(gallery.thumbnail, photo)
+    # 卡上的照片不会再变，可以放心长缓存
+    return Response(data, media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/photos/{seq}/preview")
+async def photo_preview(seq: int) -> Response:
+    """全尺寸预览。JPEG 取原图，RAW 抽内嵌的 6000x4000 预览（0.05s）。"""
+    photo = _photo_or_404(seq)
+    data, source = await _run(gallery.preview, photo)
+    return Response(data, media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400",
+                             "X-Preview-Source": source})
+
+
+@app.get("/api/photos/{seq}/original")
+async def photo_original(seq: int, raw: bool = False) -> Response:
+    """下载原图。NEF 约 23MB，传输本身约 1s。"""
+    photo = _photo_or_404(seq)
+    data, name = await _run(gallery.original, photo, prefer_raw=raw)
+    media = "image/jpeg" if name.upper().endswith((".JPG", ".JPEG")) else \
+        "application/octet-stream"
+    return Response(data, media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+        "Cache-Control": "public, max-age=86400",
+    })
 
 
 # ---------- 延时 ----------

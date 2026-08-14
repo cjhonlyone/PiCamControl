@@ -74,8 +74,32 @@
       <legend>最近一张</legend>
       <div id="lastShot" class="last-shot">—</div>
     </fieldset>
+
+    <fieldset>
+      <legend>相册 <span id="galCount" class="muted"></span></legend>
+      <p class="hint">本次服务启动后拍的照片。点击看全尺寸大图。</p>
+      <div id="gallery" class="gallery"></div>
+    </fieldset>
   </section>
 </main>
+
+<div id="viewer" class="viewer hidden">
+  <div class="viewer-bar">
+    <span id="vTitle"></span>
+    <span class="spacer"></span>
+    <a id="vDownload" class="btn-link" download>下载原图</a>
+    <button id="vClose" class="btn-link">✕ 关闭</button>
+  </div>
+  <div class="viewer-body">
+    <img id="vImg" alt="全尺寸预览">
+    <div id="vLoading" class="viewer-loading">载入中…</div>
+  </div>
+  <div class="viewer-nav">
+    <button id="vPrev">← 上一张</button>
+    <span id="vMeta" class="muted"></span>
+    <button id="vNext">下一张 →</button>
+  </div>
+</div>
 
 <script src="/static/app.js"></script>
 </body>

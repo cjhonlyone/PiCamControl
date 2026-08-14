@@ -128,7 +128,10 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 .chips button { flex: 0 0 auto; min-height: 38px; font-size: 14px; }
 .chips button.active { background: #1e4b7a; border-color: var(--accent); }
 
-.focus-row button { flex: 1 1 60px; font-size: 13px; }
+/* 三列：第一行三档「近」，第二行三档「远」，比 flex 换行整齐 */
+.focus-row { display: grid; grid-template-columns: repeat(3, 1fr); }
+.focus-row button { font-size: 13px; }
+@media (min-width: 560px) { .focus-row { grid-template-columns: repeat(6, 1fr); } }
 
 .params { display: grid; gap: 8px; }
 .params .p {
@@ -182,6 +185,85 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 
 .last-shot { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
 .last-shot img { width: 96px; border-radius: 4px; border: 1px solid var(--line); }
+
+/* ---------- 相册 ---------- */
+
+.muted { color: var(--muted); font-weight: normal; font-size: 12px; }
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.gallery .cell {
+  position: relative;
+  aspect-ratio: 3 / 2;
+  background: #10131a;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+  cursor: pointer;
+  padding: 0;
+}
+.gallery .cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.gallery .cell .tag {
+  position: absolute; left: 0; bottom: 0;
+  background: rgba(0,0,0,.65); color: #cfd6e0;
+  font-size: 10px; padding: 1px 4px; border-top-right-radius: 4px;
+}
+.gallery .cell.raw::after {
+  content: "RAW";
+  position: absolute; right: 2px; top: 2px;
+  background: rgba(0,0,0,.65); color: #9fd0ff;
+  font-size: 9px; padding: 1px 3px; border-radius: 3px;
+}
+.gallery .empty { grid-column: 1 / -1; color: var(--muted); font-size: 13px; padding: 6px 0; }
+
+/* ---------- 大图查看器 ---------- */
+
+.viewer {
+  position: fixed; inset: 0; z-index: 50;
+  background: #000;
+  display: flex; flex-direction: column;
+}
+.viewer-bar, .viewer-nav {
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 12px;
+  background: #0d1015;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  flex: 0 0 auto;
+}
+.viewer-nav { border-bottom: none; border-top: 1px solid var(--line); justify-content: space-between; }
+.viewer-bar .spacer { flex: 1; }
+.btn-link {
+  background: none; border: none; color: var(--accent);
+  font-size: 14px; cursor: pointer; padding: 8px; text-decoration: none;
+  min-height: 44px; display: inline-flex; align-items: center;
+}
+.viewer-body {
+  flex: 1; min-height: 0;
+  display: flex; align-items: center; justify-content: center;
+  overflow: auto;
+  position: relative;
+}
+/* 全尺寸预览默认适配屏幕；点一下切到 100% 看合焦细节 */
+.viewer-body img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }
+.viewer-body img.actual {
+  max-width: none; max-height: none;
+  image-rendering: pixelated;
+  cursor: zoom-out;
+}
+.viewer-loading {
+  position: absolute; color: var(--muted); font-size: 14px;
+}
+.viewer-nav button {
+  background: #1a1f27; color: var(--fg);
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 0 14px; min-height: 44px; font-size: 14px; cursor: pointer;
+}
+.viewer-nav button:disabled { opacity: .4; }
 
 @media (min-width: 720px) {
   main { grid-template-columns: 1.2fr 1fr; align-items: start; }

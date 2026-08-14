@@ -14,6 +14,7 @@
 | 放大对焦 | 硬件放大 25% / 50% / 100% / 200%，点画面选放大位置 |
 | 对焦 | 点击自动对焦 + 手动步进微调（±50 / ±200 / ±1000）。**自动对焦目前在本机失败，见下文**；手动步进已验证可靠 |
 | 拍照 | 单张，返回 160x120 缩略图做即时确认；原图留在卡上 |
+| 远程看片 | 本次服务启动后拍的照片进相册，缩略图 + 全尺寸大图（RAW 走内嵌预览），可下原图 |
 | 延时摄影 | 指定间隔 + 总张数/总时长，可延后开始、暂停、继续、中止 |
 | 相机参数 | ISO、快门、光圈、曝光补偿、白平衡、画质、尺寸等在线可调 |
 | 状态 | 机型、电量、帧率、连接状态；断线自动重连（退避 1→30s） |
@@ -69,6 +70,7 @@ sudo systemctl restart picam     # 重启
 | `picam/camera.py` | 相机工作线程：串行化、重连、预览帧分发 |
 | `picam/ops.py` | 参数读写、LiveView、放大、对焦 |
 | `picam/capture.py` | 拍照与延时调度器 |
+| `picam/gallery.py` | 本次会话的照片索引、缩略图缓存、RAW 内嵌预览抽取 |
 | `picam/app.py` | FastAPI 路由、MJPEG 流、坐标换算 |
 | `static/` | 前端单页（手机优先） |
 | `probe.py` | 相机能力探测，输出 `probe_report.json` |
@@ -103,6 +105,11 @@ sudo systemctl restart picam     # 重启
 - **`readonly` 不是固定属性**。LV 开着时 `expprogram` 变成可写（误触就会把 M 改成 P），
   而 `shutterspeed` / `f-number` 变成只读且读数是实时测光值而非设定值；关掉 LV 全部
   自动恢复。别在 LV 期间判断参数可改性，也别把那时的快门读数当设定值。
+- **`file_read` 必须传可写的 buffer 视图**。传 `bytearray` 会静默读回全零，
+  要写成 `memoryview(bytearray(n))`。相册抽 RAW 内嵌预览全靠这个部分读。
+- **RAW+JPEG 时 `capture()` 只回 JPG 那一条路径**，不会补发第二个 `FILE_ADDED`
+  事件。用 `file_get_info` 去卡上确认 RAW 兄弟文件要 18.8s（触发整目录扫描），
+  所以改成顺手读一下 `imagequality` 推断——它就在同一次 `get_config()` 里，几乎免费。
 
 ### 自动对焦当前不可用（待现场确认）
 
@@ -126,6 +133,17 @@ sudo systemctl restart picam     # 重启
   这是预期行为。
 - **延时期间保持 LV 关闭**，减少发热和无用开销。任务结束后若原本开着会自动恢复。
 - **延时状态不落盘**。定位是小时级延时，掉电不续拍。
+
+### 相册
+
+- **只索引本次服务启动后拍的照片**，不扫卡。列一次卡上目录要 18.8s（803 张）到
+  34.3s（1427 张），一开机就扫会把界面卡死；而"看刚拍的"覆盖了绝大多数场景。
+  重启服务后相册清空，卡上照片一张不少。
+- **点开大图默认不下原图**。JPEG 直接取原图（3.4MB / 0.15s）；RAW 只读文件头后
+  1MB 的窗口，从里面抽出机身自带的 **6000x4000 内嵌预览**（471KB / 0.05s）——
+  比拉整个 23MB 的 NEF 少传 46 倍数据，看构图和合焦完全够用。要原图点"下载原图"。
+- **大图上点一下切换 100% 实际像素**（`image-rendering: pixelated`），用来核对合焦。
+- 缩略图在内存里缓存最近 300 张，索引最多留 2000 条。
 
 ## 长时间延时前的建议
 
@@ -160,6 +178,10 @@ usbcore.autosuspend=-1
 | GET | `/api/timelapse` | 延时状态 |
 | POST | `/api/timelapse/start` | `{"interval", "count"\|"duration", "delay"}` |
 | POST | `/api/timelapse/pause` \| `/resume` \| `/abort` | 延时控制 |
+| GET | `/api/photos` | 本次会话的照片列表（`?limit`、`?offset`） |
+| GET | `/api/photos/{seq}/thumb` | 160x120 缩略图 |
+| GET | `/api/photos/{seq}/preview` | 全尺寸大图；响应头 `X-Preview-Source` 标明来源 |
+| GET | `/api/photos/{seq}/original` | 下载原图（`?raw=1` 取 RAW 兄弟文件） |
 
 参数设置被相机吸附到别的合法值时，返回的是回读结果，前端据此纠正 UI。
 
