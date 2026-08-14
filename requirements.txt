@@ -1,0 +1,4 @@
+gphoto2>=2.5.0
+fastapi>=0.115
+uvicorn[standard]>=0.32
+Pillow>=11.0

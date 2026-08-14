@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 运行时产物
+captures/
+logs/
+*.log
+probe_report.json
+probe_frames/
+
+# 参考资料里的大体积网页存档（保留 ex/*.py 与 ex/out*.txt）
+ex/*.html
+pg112.html
+
+# 本地配置
+config.local.json
+.claude/settings.local.json
