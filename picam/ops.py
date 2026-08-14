@@ -160,7 +160,8 @@ def start_liveview(worker: CameraWorker) -> dict[str, Any]:
 
     worker.submit(job)
     worker._lv_active = True
-    worker._set_state(lv_active=True, error=None)
+    # 分辨率随 liveviewsize 变，清空让首帧重新探测
+    worker._set_state(lv_active=True, error=None, lv_resolution=None)
     time.sleep(1.0)             # 反光镜抬起需要时间，首帧之前会失败
     return {"lv_active": True}
 
@@ -215,9 +216,29 @@ def set_af_area(worker: CameraWorker, x: int, y: int) -> dict[str, Any]:
     return worker.submit(job)
 
 
+class AutofocusFailed(RuntimeError):
+    """机身收到了 AF 指令但没能合焦。"""
+
+
 def autofocus(worker: CameraWorker) -> dict[str, Any]:
+    """驱动机身自动对焦。
+
+    实测：合不上焦时 autofocusdrive 返回 [-1] Unspecified error，与"指令不支持"
+    用的是同一个码，无法区分。最常见的原因是镜头 AF/M 开关在 M（此时机身完全
+    无法驱动对焦），其次是场景反差不足（夜景、纯色墙面）。
+    所以这里把 -1 翻译成可操作的提示，而不是原样抛出。
+    """
     def job(cam: gp.Camera) -> dict[str, Any]:
-        CameraWorker._set_cfg(cam, "autofocusdrive", 1)
+        try:
+            CameraWorker._set_cfg(cam, "autofocusdrive", 1, force=True)
+        except gp.GPhoto2Error as e:
+            if e.code == gp.GP_ERROR:
+                raise AutofocusFailed(
+                    "自动对焦失败：机身没能合焦。请检查镜头 AF/M 开关是否在 AF，"
+                    "以及画面是否有足够反差（夜景/纯色面对焦会失败）。"
+                    "手动对焦步进不受影响，可直接使用。"
+                ) from e
+            raise
         return {"autofocus": "ok"}
 
     return worker.submit(job, timeout=30.0)
@@ -272,4 +293,16 @@ def manual_focus(worker: CameraWorker, steps: int) -> dict[str, Any]:
         cam.set_config(cfg)
         return {"steps": val}
 
-    return worker.submit(job, timeout=30.0)
+    try:
+        return worker.submit(job, timeout=30.0)
+    except gp.GPhoto2Error as e:
+        if e.code != gp.GP_ERROR_CAMERA_BUSY or not worker.snapshot()["lv_active"]:
+            raise
+        # 实测：一次失败的 autofocusdrive 会在机身里留下没结束的对焦操作，
+        # 此后 MFDrive 一直回 -110 且不会自行恢复。重开一次 LV 就能解开。
+        # 只在真的撞上时才做这个补救，因为它要花掉约 2.5s。
+        log.info("MFDrive 报忙（可能是上一次 AF 失败留下的），重开 LV 后重试")
+        stop_liveview(worker)
+        time.sleep(1.2)
+        start_liveview(worker)
+        return worker.submit(job, timeout=30.0)

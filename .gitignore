@@ -19,3 +19,6 @@ pg112.html
 # 本地配置
 config.local.json
 .claude/settings.local.json
+
+# 测试产生的临时缩略图
+shot_thumb*.jpg

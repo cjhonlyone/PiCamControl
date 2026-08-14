@@ -25,18 +25,50 @@ PREVIEW_POLL_HZ = 30.0
 # 断线重连退避
 RECONNECT_BACKOFF = [1, 2, 5, 10, 20, 30]
 
-# 这些错误码代表会话已死，需要重连
+# 电量刷新间隔。读一次要走一趟 PTP，没必要跟着状态轮询走
+BATTERY_POLL_S = 30.0
+
+# 这些错误码代表会话已死，需要重连。
+# 注意不含 -113 GP_ERROR_CAMERA_ERROR：它只表示"这条命令相机不干"（例如对焦
+# 驱动到行程末端），会话本身是好的。实测把它当致命错误会导致每次撞到对焦
+# 极限就重连一次，白丢 LV。真的死了的话，下一条命令会返回 IO 错误，届时再重连。
 FATAL_CODES = {
     gp.GP_ERROR_IO,
     gp.GP_ERROR_IO_USB_CLAIM,
     gp.GP_ERROR_IO_USB_FIND,
-    gp.GP_ERROR_CAMERA_ERROR,
     gp.GP_ERROR_TIMEOUT,
 }
 
 
 class CameraBusy(Exception):
     """相机忙且调用方不愿排队。"""
+
+
+def _jpeg_dims(data: bytes) -> tuple[int, int] | None:
+    """从 JPEG 头里读出宽高，不做解码。
+
+    只为在状态里显示 LV 分辨率，失败就返回 None，不值得为此拖进 Pillow。
+    """
+    i = 2
+    n = len(data)
+    while i + 9 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            i += 2
+            continue
+        seg_len = int.from_bytes(data[i + 2:i + 4], "big")
+        # SOF0..SOF15，跳过 DHT(C4)/JPG(C8)/DAC(CC)
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            h = int.from_bytes(data[i + 5:i + 7], "big")
+            w = int.from_bytes(data[i + 7:i + 9], "big")
+            return (w, h) if w and h else None
+        if seg_len < 2:
+            return None
+        i += 2 + seg_len
+    return None
 
 
 @dataclass(order=True)
@@ -206,6 +238,7 @@ class CameraWorker:
     def _pump(self) -> None:
         """处理队列；LV 开启时按固定频率插入取帧。"""
         next_frame_at = 0.0
+        next_battery_at = 0.0
         fps_window: list[float] = []
 
         while not self._stop.is_set() and self._camera is not None:
@@ -240,6 +273,20 @@ class CameraWorker:
                         span = fps_window[-1] - fps_window[0]
                         if span > 0:
                             self._set_state(fps=round((len(fps_window) - 1) / span, 1))
+            elif not self._lv_active:
+                self._set_state(fps=0.0)
+
+            # 空闲时顺手刷电量（LV 忙时也允许，一次 PTP 读很快）
+            if time.monotonic() >= next_battery_at:
+                next_battery_at = time.monotonic() + BATTERY_POLL_S
+                self._refresh_battery()
+
+    def _refresh_battery(self) -> None:
+        try:
+            w = self._camera.get_config().get_child_by_name("batterylevel")
+            self._set_state(battery=w.get_value())
+        except gp.GPhoto2Error as e:
+            log.debug("读电量失败: %s", e)
 
     def _exec(self, job: _Job) -> None:
         try:
@@ -264,6 +311,10 @@ class CameraWorker:
             if not data.startswith(b"\xff\xd8"):
                 log.warning("预览帧不是合法 JPEG，丢弃")
                 return False
+            if self.state.get("lv_resolution") is None:
+                dims = _jpeg_dims(data)
+                if dims:
+                    self._set_state(lv_resolution=f"{dims[0]}x{dims[1]}")
             self._publish_frame(data)
             return True
         except gp.GPhoto2Error as e:

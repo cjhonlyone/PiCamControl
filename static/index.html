@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PiCamControl</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <span id="model">连接中…</span>
+  <span class="spacer"></span>
+  <span id="batt" class="pill"></span>
+  <span id="fps" class="pill"></span>
+  <span id="dot" class="dot"></span>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<main>
+  <section class="preview-wrap">
+    <div id="stage" class="stage">
+      <img id="preview" alt="实时预览">
+      <div id="placeholder" class="placeholder">预览未开启</div>
+      <div id="tapmark" class="tapmark hidden"></div>
+    </div>
+    <p class="hint" id="tapHint">点击画面设置对焦点（放大窗口会跟随该点）</p>
+  </section>
+
+  <section class="panel">
+    <div class="row">
+      <button id="lvBtn" class="primary">开启预览</button>
+      <button id="shotBtn" class="shutter">拍照</button>
+    </div>
+
+    <fieldset>
+      <legend>放大对焦</legend>
+      <div id="zoomRow" class="chips"></div>
+      <div class="row focus-row">
+        <button data-step="-1000" class="fx">近 ⏪</button>
+        <button data-step="-200"  class="fx">近 ◀</button>
+        <button data-step="-50"   class="fx">近 ‹</button>
+        <button data-step="50"    class="fx">› 远</button>
+        <button data-step="200"   class="fx">▶ 远</button>
+        <button data-step="1000"  class="fx">⏩ 远</button>
+      </div>
+      <div class="row">
+        <button id="afBtn">自动对焦</button>
+        <span class="hint" id="focusHint"></span>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>相机参数</legend>
+      <div id="params" class="params"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>延时拍摄</legend>
+      <div class="row tl-inputs">
+        <label>间隔<input id="tlInterval" type="number" value="10" min="1" step="1"> 秒</label>
+        <label>张数<input id="tlCount" type="number" value="60" min="1" step="1"></label>
+        <label>延后<input id="tlDelay" type="number" value="0" min="0" step="1"> 秒</label>
+      </div>
+      <div class="row">
+        <button id="tlStart" class="primary">开始</button>
+        <button id="tlPause" disabled>暂停</button>
+        <button id="tlAbort" class="danger" disabled>中止</button>
+      </div>
+      <div id="tlStatus" class="tl-status"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>最近一张</legend>
+      <div id="lastShot" class="last-shot">—</div>
+    </fieldset>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
