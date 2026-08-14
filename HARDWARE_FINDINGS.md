@@ -85,9 +85,26 @@ del cf
 > `sx = cx / lv_w * 6000`，`sy = cy / lv_h * 4000`，再以 `f"{sx}x{sy}"` 下发。
 > 6000x4000 应从 `imagesize` 动态读取，不要写死。
 
-### 3.4 manualfocusdrive 连续同向步进（来自 issue #135，待真机复验）
-同一个值连续 set 只有第一次生效。解法是 `widget.set_changed()` 强制重发，
-或在中间穿插一次反向/零值。D7200 是 range 类型，行为需实测确认。
+### 3.4 manualfocusdrive 有隐藏前置条件：liveviewaffocus 必须是 AF-S
+初次实现时 MFDrive 六次调用全部报 `[-1] Unspecified error`。逐档实测
+`liveviewaffocus` 后找到原因：
+
+| `liveviewaffocus` | MFDrive 结果 |
+|---|---|
+| **`Single-servo AF`** | ✅ **可用** |
+| `Full-time-servo AF` | ❌ `-110 I/O in progress`（机身连续对焦中，恒忙） |
+| `Manual Focus (selection)` | ❌ `-1` |
+| `Manual Focus (fixed)`（相机原设置） | ❌ `-1` |
+
+> **实现要求**：下发 MFDrive 前先把 `liveviewaffocus` 切到 `Single-servo AF`
+> （`ops._ensure_mf_ready`）。注意 `focusmode` 是只读的 `Manual`（机身/镜头
+> 拨杆决定），但它**不**妨碍 MFDrive —— 只要 LV 对焦模式是 AF-S 即可。
+
+顺带确认：`autofocusdrive` 在 `Manual Focus (fixed)` 下也能返回成功。
+
+### 3.5 issue #135 的 set_changed 解法在 D7200 上确认有效
+加上 `w.set_changed(1)` 后，连续三次下发**相同**的 `100`（以及三次 `-100`）
+全部成功，不再出现"只有第一次生效"。
 
 ---
 
