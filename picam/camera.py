@@ -108,6 +108,8 @@ class CameraWorker:
             "lv_resolution": None,
             "fps": 0.0,
             "battery": None,
+            "af_center": None,          # 当前 AF 中心点（传感器坐标），用于放大后偏移计算
+            "zoom_level": None,         # 当前放大档位字符串
         }
         self._state_lock = threading.Lock()
 

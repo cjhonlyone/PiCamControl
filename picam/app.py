@@ -197,7 +197,8 @@ class ZoomBody(BaseModel):
 
 @app.post("/api/zoom")
 async def zoom(body: ZoomBody) -> dict[str, Any]:
-    return await _run(ops.set_zoom, worker, body.level)
+    caps = await capabilities()
+    return await _run(ops.set_zoom, worker, body.level, caps.get("sensor"))
 
 
 class AfAreaBody(BaseModel):
@@ -214,12 +215,34 @@ class AfAreaBody(BaseModel):
 
 @app.post("/api/focus/area")
 async def focus_area(body: AfAreaBody) -> dict[str, Any]:
+    """把点击的位置设为 AF 点（同时也是放大窗口的中心）。
+
+    语义统一：无论当前放没放大，点哪儿哪儿就成为画面中心。
+      未放大——整幅传感器都在画面里，点击位置按比例直接映射到传感器坐标；
+      已放大——画面只是传感器上的一个窗口，点击是相对窗口中心的偏移，
+              要按当前档位的窗口尺寸折算回传感器坐标再叠加到旧中心上。
+    """
     caps = await capabilities()
     sensor = caps.get("sensor") or {"width": 6000, "height": 4000}
-    sx = int(min(max(body.x / body.frame_w, 0.0), 1.0) * sensor["width"])
-    sy = int(min(max(body.y / body.frame_h, 0.0), 1.0) * sensor["height"])
+    sw, sh = sensor["width"], sensor["height"]
+
+    st = worker.snapshot()
+    level = st.get("zoom_level") or "Entire Display"
+    win_w, win_h = ops.zoom_window(level, sw, sh)
+
+    if win_w >= sw and win_h >= sh:
+        sx = body.x / body.frame_w * sw
+        sy = body.y / body.frame_h * sh
+    else:
+        cx, cy = st.get("af_center") or [sw / 2, sh / 2]
+        sx = cx + (body.x - body.frame_w / 2) / body.frame_w * win_w
+        sy = cy + (body.y - body.frame_h / 2) / body.frame_h * win_h
+
+    sx, sy = ops.clamp_center(sx, sy, win_w, win_h, sw, sh)
     r = await _run(ops.set_af_area, worker, sx, sy)
     r["sensor"] = sensor
+    r["zoom_level"] = level
+    r["window"] = [win_w, win_h]
     return r
 
 

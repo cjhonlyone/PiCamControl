@@ -160,8 +160,11 @@ def start_liveview(worker: CameraWorker) -> dict[str, Any]:
 
     worker.submit(job)
     worker._lv_active = True
-    # 分辨率随 liveviewsize 变，清空让首帧重新探测
-    worker._set_state(lv_active=True, error=None, lv_resolution=None)
+    # 分辨率随 liveviewsize 变，清空让首帧重新探测。
+    # 放大档位也要复位：实测机身在 LV 关闭时会自己回到 Entire Display，
+    # 状态若仍记着放大档，重开后第一次点击会按"已放大"去算偏移，画面就跳了。
+    worker._set_state(lv_active=True, error=None, lv_resolution=None,
+                      zoom_level="Entire Display")
     time.sleep(1.0)             # 反光镜抬起需要时间，首帧之前会失败
     return {"lv_active": True}
 
@@ -176,11 +179,49 @@ def stop_liveview(worker: CameraWorker) -> dict[str, Any]:
         worker.submit(job)
     except gp.GPhoto2Error as e:
         log.warning("关闭 LV 失败: %s", e)
-    worker._set_state(lv_active=False, fps=0.0)
+    worker._set_state(lv_active=False, fps=0.0, zoom_level="Entire Display")
     return {"lv_active": False}
 
 
-def set_zoom(worker: CameraWorker, level: str) -> dict[str, Any]:
+# 档位标签是"显示缩放比"，不是放大倍率：100% 表示 LV 图像一个像素对应传感器
+# 一个像素。实测标定（命令已知的传感器位移，量画面平移了多少像素反推）：
+#   25% → 2560x1920   50% → 1280x960   100% → 640x480   200% → 320x240
+# 即窗口 = 640k x 480k，k = 100/档位百分比。放大后 LV 帧是 640x480（4:3，窗口
+# 铺满），未放大时是 640x424（3:2，整块传感器）——窗口不是传感器的等比缩小，
+# 按 sensor*ratio 算会同时错在尺寸和宽高比上。
+ZOOM_WINDOW = {
+    "25%": (2560, 1920),
+    "50%": (1280, 960),
+    "100%": (640, 480),
+    "200%": (320, 240),
+}
+
+
+def zoom_window(level: str | None, sensor_w: int, sensor_h: int) -> tuple[int, int]:
+    """当前档位下画面覆盖的传感器区域。Entire Display 与未知档位按整幅算。"""
+    return ZOOM_WINDOW.get(level or "", (sensor_w, sensor_h))
+
+
+def clamp_center(x: float, y: float, win_w: int, win_h: int,
+                 sensor_w: int, sensor_h: int) -> tuple[int, int]:
+    """把放大窗口中心夹进传感器边界内。
+
+    实测：机身自己会夹。25% 档（窗口 2560 宽）命令中心 x=5000、5600 时画面
+    纹丝不动，窗口停在 4720 = 6000-2560/2。我们必须跟着夹，否则状态里记下的
+    中心会落在机身够不到的地方，下一次点击的偏移就整体走偏——表现即画面乱跳。
+
+    未放大时窗口即整幅，AF 点可以落在画面任意位置，只做边界保护。
+    """
+    hw, hh = win_w / 2, win_h / 2
+    cx = max(0.0, min(x, sensor_w)) if win_w >= sensor_w \
+        else max(hw, min(x, sensor_w - hw))
+    cy = max(0.0, min(y, sensor_h)) if win_h >= sensor_h \
+        else max(hh, min(y, sensor_h - hh))
+    return int(round(cx)), int(round(cy))
+
+
+def set_zoom(worker: CameraWorker, level: str,
+             sensor: dict[str, int] | None = None) -> dict[str, Any]:
     """设置硬件放大档位。
 
     实测 D7200 支持 Entire Display / 25% / 50% / 100% / 200%，
@@ -196,7 +237,18 @@ def set_zoom(worker: CameraWorker, level: str) -> dict[str, Any]:
         cam.set_config(cfg)
         return {"zoom": level}
 
-    return worker.submit(job)
+    r = worker.submit(job)
+    # 记到状态里，前端换算偏移时要知道当前档位。
+    # 换档会改变窗口大小，原来合法的中心可能已经越界（例如全画面时把 AF 点点
+    # 在边角，再切到 25%），机身此时会把窗口夹回来，状态要跟着夹才不脱节。
+    with worker._state_lock:
+        worker.state["zoom_level"] = level
+        c = worker.state.get("af_center")
+        if c and sensor:
+            sw, sh = sensor["width"], sensor["height"]
+            ww, wh = zoom_window(level, sw, sh)
+            worker.state["af_center"] = list(clamp_center(c[0], c[1], ww, wh, sw, sh))
+    return r
 
 
 # ---------- 对焦 ----------
@@ -213,7 +265,11 @@ def set_af_area(worker: CameraWorker, x: int, y: int) -> dict[str, Any]:
         CameraWorker._set_cfg(cam, "changeafarea", f"{int(x)}x{int(y)}")
         return {"af_area": [int(x), int(y)]}
 
-    return worker.submit(job)
+    r = worker.submit(job)
+    # 记到状态里，放大后点击要知道当前窗口中心算偏移
+    with worker._state_lock:
+        worker.state["af_center"] = [int(x), int(y)]
+    return r
 
 
 class AutofocusFailed(RuntimeError):
