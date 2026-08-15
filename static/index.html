@@ -41,7 +41,7 @@
       <div class="row tl-inputs">
         <label>间隔<input id="tlInterval" type="number" value="10" min="1" step="1"> 秒</label>
         <label>张数<input id="tlCount" type="number" value="60" min="1" step="1"></label>
-        <label>延后<input id="tlDelay" type="number" value="0" min="0" step="1"> 秒</label>
+        <!-- <label>延后<input id="tlDelay" type="number" value="0" min="0" step="1"> 秒</label> -->
       </div>
       <div class="row">
         <button id="tlStart" class="primary">开始</button>
@@ -58,14 +58,12 @@
       <div id="zoomRow" class="chips"></div>
       <div class="steplab">对焦步长 <span id="stepCur" class="muted"></span></div>
       <div id="stepRow" class="chips"></div>
-      <div class="row focus-row">
+      <div class="focus-row">
         <button class="fx" data-dir="-1">◀ 近</button>
         <button class="fx" data-dir="1">远 ▶</button>
       </div>
-      <div class="row">
-        <button id="afBtn">自动对焦</button>
-        <span class="hint" id="focusHint"></span>
-      </div>
+      <button id="afBtn">自动对焦</button>
+      <p class="hint" id="focusHint"></p>
     </fieldset>
 
     <fieldset>

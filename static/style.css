@@ -107,6 +107,8 @@ main {
 .stack { display: grid; gap: 12px; align-content: start; }
 
 fieldset {
+  display: grid;
+  gap: 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 12px 12px;
@@ -122,7 +124,7 @@ legend { color: var(--muted); font-size: 12px; padding: 0 4px; }
 
 button {
   flex: 1 1 auto;
-  min-height: 36px;
+  min-height: 26px;
   min-width: 60px;
   padding: 0 14px;
   border: 1px solid var(--line);
@@ -145,15 +147,25 @@ button.primary { background: #1e4b7a; border-color: #2a5f96; }
 button.danger  { background: #5c2a25; border-color: #7a3730; }
 button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 
-.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.chips button { flex: 0 0 auto; min-height: 30px; font-size: 14px; padding: 0 12px; }
+/* 档位铺满整行、彼此等宽，和下面的近/远、自动对焦左右齐平。
+   档位个数随机身而变（放大档位是探测出来的），用 auto-fit 让它自己分列，
+   窄到放不下就整行换行，不会挤成一团 */
+.chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(56px, 1fr));
+  gap: 6px;
+}
+.chips button { min-width: 0; min-height: 30px; font-size: 14px; padding: 0 6px; }
 .chips button.active { background: #1e4b7a; border-color: var(--accent); }
 
-/* 只剩近/远两个键，长按连续步进时高亮 */
-.focus-row { display: grid; grid-template-columns: 1fr 1fr; }
+/* 近/远两个键平分一行，自动对焦独占下一行、宽度与上面这行齐平
+   （它是 fieldset 网格的直接子项，默认就撑满一列）。长按连续步进时高亮 */
+.focus-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .focus-row button { font-size: 15px; touch-action: none; user-select: none; }
 .focus-row button.holding { background: var(--accent); border-color: var(--accent); }
-.steplab { font-size: 13px; color: var(--muted); margin: 4px 0; }
+/* fieldset 自己有 8px gap，提示文字不用再叠一层外边距 */
+fieldset > .hint { margin-top: 0; }
+.steplab { font-size: 13px; color: var(--muted); margin: 0; }
 
 .params { display: grid; gap: 8px; }
 .params .p {
@@ -186,9 +198,9 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
   white-space: nowrap;
 }
 .tl-inputs input {
-  width: 64px;
-  min-width: 0;
-  min-height: 34px;
+  width: 60px;
+  min-width: 60px;
+  min-height: 20px;
   background: #262b33;
   color: var(--fg);
   border: 1px solid var(--line);
