@@ -73,6 +73,9 @@ def _err(e: BaseException) -> HTTPException:
         return HTTPException(503, msg)
     if isinstance(e, TimeoutError):
         return HTTPException(504, "相机操作超时")
+    # 相机不在（关机/拔线）时 worker 直接快速失败，别让请求挂满 30 秒
+    if isinstance(e, ConnectionError):
+        return HTTPException(503, str(e))
     if isinstance(e, (ValueError, PermissionError)):
         return HTTPException(400, str(e))
     # ops 层用 RuntimeError 表示"相机当前状态不允许这么做"，且消息已是人话

@@ -422,6 +422,30 @@ document.addEventListener('keydown', (e) => {
 
 // ---------- 轮询 ----------
 
+/** 能力/参数/相册这三样要相机在线才读得到。所以不放在启动路径上——
+ *  相机关着时它们会失败，页面会一直停在"连接中…"连错误都显示不出来。
+ *  改成轮询看到相机连上了再拉；断开后清标记，插回来自动重拉，不用刷新页面。 */
+let dataLoaded = false;
+let dataLoading = false;
+let nextDataTry = 0;
+
+async function loadCameraData() {
+  if (dataLoaded || dataLoading || Date.now() < nextDataTry) return;
+  dataLoading = true;
+  try {
+    caps = await api('/api/capabilities');
+    renderZoom();
+    await loadParams();
+    await loadGallery();
+    dataLoaded = true;
+  } catch (e) {
+    banner(`读取相机信息失败: ${e.message}`, true);
+    nextDataTry = Date.now() + 5000;    // 别每 1.5s 撞一次
+  } finally {
+    dataLoading = false;
+  }
+}
+
 async function poll() {
   try {
     const s = await api('/api/status');
@@ -434,6 +458,8 @@ async function poll() {
     if (!c.connected) {
       banner(c.error ? `相机未连接: ${c.error}` : '相机未连接', true);
       if (lvOn) hideStream();
+      dataLoaded = false;       // 相机回来时重新读一遍（可能换了机身/改了设置）
+      nextDataTry = 0;
     } else if (c.error) {
       banner(c.error, true);
     } else {
@@ -443,21 +469,14 @@ async function poll() {
     if (lvOn && !c.lv_active && !s.timelapse.running) hideStream();
 
     renderTimelapse(s.timelapse);
+    if (c.connected) loadCameraData();
   } catch (e) {
     banner(`服务不可达: ${e.message}`, true);
   }
 }
 
-async function init() {
+function init() {
   renderStepRow();
-  try {
-    caps = await api('/api/capabilities');
-    renderZoom();
-    await loadParams();
-    await loadGallery();
-  } catch (e) {
-    banner(`初始化失败: ${e.message}`, true);
-  }
   poll();
   setInterval(poll, 1500);
 }

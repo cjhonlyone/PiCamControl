@@ -25,6 +25,9 @@ PREVIEW_POLL_HZ = 30.0
 # 断线重连退避
 RECONNECT_BACKOFF = [1, 2, 5, 10, 20, 30]
 
+# 相机没连上时，submit 最多等这么久再放弃（等的是"正在连"的那一小段）
+CONNECT_GRACE = 3.0
+
 # 电量刷新间隔。读一次要走一趟 PTP，没必要跟着状态轮询走
 BATTERY_POLL_S = 30.0
 
@@ -98,6 +101,9 @@ class CameraWorker:
 
         self._camera: gp.Camera | None = None
         self._lv_active = False
+        # 相机是否已连上。submit 用它做快速失败：断开期间主循环在重连退避里，
+        # 根本不会去消费队列，投进去的作业只能干等到超时
+        self._connected = threading.Event()
 
         # 对外可读的状态快照
         self.state: dict[str, Any] = {
@@ -141,7 +147,16 @@ class CameraWorker:
         """把一个操作投递到相机线程并等待结果。
 
         fn 会在相机线程内被调用，参数是活的 gp.Camera。
+
+        相机没连上时直接抛 ConnectionError，不投队列：此时主循环卡在重连退避里
+        （最长 30s 一轮），作业不会被消费，等下去只能等到 timeout。宽限
+        CONNECT_GRACE 秒是为了照顾"服务刚起来、首帧连接还没完成"和短暂重连，
+        这两种情况等一下就好，不该报错。
         """
+        if not self._connected.wait(CONNECT_GRACE):
+            err = self.snapshot().get("error")
+            raise ConnectionError(f"相机未连接{f'：{err}' if err else ''}")
+
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
@@ -206,6 +221,7 @@ class CameraWorker:
             model = cam.get_abilities().model
             self._camera = cam
             self._lv_active = False
+            self._connected.set()
             self._set_state(connected=True, model=model, error=None,
                             lv_active=False)
             log.info("相机已连接: %s", model)
@@ -214,6 +230,7 @@ class CameraWorker:
             msg = str(e)
             if e.code == gp.GP_ERROR_IO_USB_CLAIM:
                 msg += "（设备被其他进程占用）"
+            self._connected.clear()
             self._set_state(connected=False, error=msg)
             try:
                 cam.exit()
@@ -224,6 +241,7 @@ class CameraWorker:
     def _disconnect(self) -> None:
         if self._camera is None:
             return
+        self._connected.clear()
         try:
             if self._lv_active:
                 self._set_cfg(self._camera, "viewfinder", 0)
