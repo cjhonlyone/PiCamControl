@@ -39,7 +39,10 @@ FEATURES = {
     "imagesize": "尺寸",
     "focusmode": "对焦模式",
     "expprogram": "曝光模式",
-    "meteringmode": "测光",
+    "meteringmode": "测光（D7200 无此项，真名见下）",
+    "exposuremetermode": "测光模式",
+    "lightmeter": "测光读数（1 格 = 1/6 EV）",
+    "lowlight": "低光提示",
     "batterylevel": "电量",
 }
 

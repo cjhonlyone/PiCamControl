@@ -15,12 +15,17 @@ from .camera import PRIO_CONTROL, PRIO_PREVIEW, CameraWorker
 
 log = logging.getLogger(__name__)
 
-# 前端可调的参数白名单。meteringmode 在 D7200 上不存在，故不在此列；
-# 实际可用项仍以运行时探测为准。
+# 读取并展示的参数，顺序即前端显示顺序。曝光三要素 + 测光读数排在最前，
+# 夜里对焦时就靠这几个判断画面为什么黑。实际可用项仍以运行时探测为准
+# （不存在的项会被 read_params 跳过）。
+#
+# 测光模式的 widget 名是 `exposuremetermode` 而不是 `meteringmode`——后者
+# D7200 确实没有，早期探测据此误判成"本机不支持测光"，其实只是名字找错了。
 PARAM_NAMES = [
     "iso", "shutterspeed", "f-number", "exposurecompensation",
-    "whitebalance", "imagequality", "imagesize", "focusmode",
-    "expprogram", "capturetarget", "liveviewsize", "liveviewafmode",
+    "lightmeter", "lowlight", "exposuremetermode",
+    "expprogram", "whitebalance", "imagequality", "imagesize",
+    "focusmode", "capturetarget", "liveviewsize", "liveviewafmode",
 ]
 
 WIDGET_TYPES = {
@@ -31,6 +36,29 @@ WIDGET_TYPES = {
     gp.GP_WIDGET_MENU: "menu",
     gp.GP_WIDGET_DATE: "date",
 }
+
+
+# 一格测光表 = 1/6 EV，量程 ±60 即 ±10 EV。实测标定见 docs/hardware-findings.md 3.15：
+# 快门每 +1 档读数 +6、ISO 每 +1 档 +6、光圈每收 1 档 -6、曝光补偿每 +1EV -6。
+LIGHTMETER_PER_EV = 6.0
+LIGHTMETER_MAX = 60
+
+
+def _readout_text(name: str, value: Any) -> str | None:
+    """把机身的原始数字读数翻成人话。不认识的项返回 None，前端照原样显示。"""
+    if name == "lightmeter":
+        # 正值 = 当前设定相对机身测光结果偏过曝。顶到量程边界时机身就不再往外走
+        # 了（实测 4s 快门读到 60 而不是算出来的 70），此时只能说"至少这么多"。
+        n = int(value)
+        ev = n / LIGHTMETER_PER_EV
+        pre = "≥ " if n >= LIGHTMETER_MAX else ("≤ " if n <= -LIGHTMETER_MAX else "")
+        return f"{pre}{ev:+.1f} EV"
+    if name == "lowlight":
+        # 机身自己给的低光提示，量程 0~3。实测正常室内恒为 0，1~3 各自对应多暗
+        # 没有实测过，所以只按"0=正常，非 0 就是暗"来说，不编具体档位含义。
+        n = int(value)
+        return "正常" if n == 0 else f"光线不足（{n}/3）"
+    return None
 
 
 def _describe(w) -> dict[str, Any]:
@@ -89,9 +117,13 @@ def read_params(worker: CameraWorker) -> dict[str, Any]:
         out = {}
         for name in PARAM_NAMES:
             try:
-                out[name] = _describe(cfg.get_child_by_name(name))
+                d = _describe(cfg.get_child_by_name(name))
             except gp.GPhoto2Error:
                 continue
+            text = _readout_text(name, d["value"])
+            if text is not None:
+                d["display"] = text
+            out[name] = d
         return out
 
     return worker.submit(job)

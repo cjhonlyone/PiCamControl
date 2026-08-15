@@ -187,6 +187,34 @@ fieldset > .hint { margin-top: 0; }
 }
 .params .ro { color: var(--muted); font-size: 13px; }
 
+/* 测光表：中间 0，右过曝左欠曝，量程 ±3 EV（与取景器里那条一致） */
+.meter { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.meter-bar {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 8px;
+  background: #262b33;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.meter-bar i { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--muted); }
+.meter-bar b {
+  position: absolute; top: -3px;
+  width: 3px; height: 12px; margin-left: -1.5px;
+  background: var(--fg); border-radius: 2px;
+  transition: left .2s;
+}
+.meter-val {
+  flex: 0 0 auto;
+  font-size: 13px;
+  min-width: 56px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.meter-val.over  { color: #ffcf9e; }
+.meter-val.under { color: #9fd0ff; }
+
 .tl-inputs label {
   display: flex;
   align-items: center;

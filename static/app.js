@@ -309,11 +309,20 @@ el.shotBtn.onclick = () => guard(el.shotBtn, async () => {
 
 const PARAM_LABELS = {
   iso: 'ISO', shutterspeed: '快门', 'f-number': '光圈',
-  exposurecompensation: '曝光补偿', whitebalance: '白平衡',
+  exposurecompensation: '曝光补偿',
+  lightmeter: '测光表', lowlight: '低光提示', exposuremetermode: '测光模式',
+  whitebalance: '白平衡',
   imagequality: '画质', imagesize: '尺寸', focusmode: '对焦模式',
   expprogram: '曝光模式', capturetarget: '存储位置',
   liveviewsize: '预览尺寸', liveviewafmode: 'LV 对焦区域',
 };
+
+/** 服务端对认识的读数会给 display（如测光表的 "+1.0 EV"）。这类项天生就是
+ *  读数，不用再缀"（只读）" —— 那是给"本来可调、当前被机身锁住"的项看的。 */
+function paramValueText(d) {
+  if (d.display != null) return d.display;
+  return d.readonly ? `${d.value}（只读）` : String(d.value);
+}
 
 async function loadParams() {
   renderParams(await api('/api/params'));
@@ -331,6 +340,30 @@ function paramsSignature(p) {
     .join('|');
 }
 
+/** 测光表画成刻度条，比一串数字好读：中间是 0，右边过曝、左边欠曝。
+ *  条子只画 ±3 EV（相机取景器里也是这个量程），超出就顶在边上并变色。 */
+const METER_EV_SPAN = 3;
+const LIGHTMETER_PER_EV = 6;    // 与 picam/ops.py 的实测标定一致
+
+function makeMeter() {
+  const wrap = document.createElement('div');
+  wrap.className = 'meter';
+  wrap.innerHTML = '<span class="meter-bar"><i></i><b></b></span>'
+                 + '<span class="meter-val"></span>';
+  return wrap;
+}
+
+function setMeter(wrap, d) {
+  const ev = Number(d.value) / LIGHTMETER_PER_EV;
+  const p = Math.max(-1, Math.min(1, ev / METER_EV_SPAN));
+  wrap.querySelector('b').style.left = `${50 + p * 50}%`;
+  const val = wrap.querySelector('.meter-val');
+  val.textContent = paramValueText(d);
+  // 差一档以内算合适，之外才提醒；正=过曝暖色，负=欠曝冷色
+  val.className = 'meter-val'
+    + (Math.abs(ev) < 1 ? '' : (ev > 0 ? ' over' : ' under'));
+}
+
 function renderParams(p) {
   el.params.innerHTML = '';
   paramNodes = {};
@@ -342,10 +375,15 @@ function renderParams(p) {
     lab.textContent = PARAM_LABELS[name] || name;
     wrap.appendChild(lab);
 
-    if (d.readonly || !d.choices) {
+    if (name === 'lightmeter') {
+      const m = makeMeter();
+      setMeter(m, d);
+      wrap.appendChild(m);
+      paramNodes[name] = m;
+    } else if (d.readonly || !d.choices) {
       const span = document.createElement('span');
       span.className = 'ro';
-      span.textContent = d.readonly ? `${d.value}（只读）` : String(d.value);
+      span.textContent = paramValueText(d);
       wrap.appendChild(span);
       paramNodes[name] = span;
     } else {
@@ -369,19 +407,22 @@ function renderParams(p) {
   }
 }
 
-/** LV 开着时快门/光圈变成只读，且读到的是**实时测光值**而不是设定值
- *  （docs/hardware-findings.md 3.10）。也就是说天一暗它就该自己变——之前不变
- *  只是因为参数只在页面加载时读了一次。这里定期原地刷新数值：不重建 DOM，
- *  否则正在操作的下拉框会被收起来；正在操作的那一项也跳过。 */
+/** 测光表、低光提示是纯读数，随场景一直在变；LV 开着时快门/光圈也变成只读的
+ *  **实时测光值**而不是设定值（docs/hardware-findings.md 3.10）。所以这些都得
+ *  定期回读才看得出它在动——之前参数只在页面加载时读了一次，看着像永远不变。
+ *  这里只原地刷新数值，不重建 DOM，否则正在操作的下拉框会被收起来；
+ *  正在操作的那一项也跳过。 */
 function updateParamValues(p) {
   if (paramsSignature(p) !== paramSig) { renderParams(p); return; }
   for (const [name, d] of Object.entries(p)) {
     const node = paramNodes[name];
     if (!node || node === document.activeElement) continue;
-    if (node.tagName === 'SELECT') {
+    if (node.classList.contains('meter')) {
+      setMeter(node, d);
+    } else if (node.tagName === 'SELECT') {
       if (node.value !== String(d.value)) node.value = d.value;
     } else {
-      node.textContent = d.readonly ? `${d.value}（只读）` : String(d.value);
+      node.textContent = paramValueText(d);
     }
   }
 }
@@ -574,8 +615,8 @@ async function poll() {
 
     renderTimelapse(s.timelapse);
     if (c.connected) loadCameraData();
-    // LV 期间快门/光圈是实时测光读数，得定期回读才看得出它在变
-    if (dataLoaded && c.lv_active && Date.now() >= nextParamRefresh) {
+    // 测光读数一直在变，LV 关着时也要回读（开预览之前就得靠它判断该怎么设）
+    if (dataLoaded && c.connected && Date.now() >= nextParamRefresh) {
       nextParamRefresh = Date.now() + PARAM_REFRESH_MS;
       api('/api/params').then(updateParamValues).catch(() => { /* 下轮再说 */ });
     }
