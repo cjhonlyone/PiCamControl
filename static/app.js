@@ -10,7 +10,7 @@ const el = {
   stepRow: $('stepRow'), stepCur: $('stepCur'),
   tlInterval: $('tlInterval'), tlCount: $('tlCount'), tlDelay: $('tlDelay'),
   tlStart: $('tlStart'), tlPause: $('tlPause'), tlAbort: $('tlAbort'),
-  tlStatus: $('tlStatus'), lastShot: $('lastShot'),
+  tlStatus: $('tlStatus'), shotHint: $('shotHint'),
   gallery: $('gallery'), galCount: $('galCount'),
   viewer: $('viewer'), vImg: $('vImg'), vTitle: $('vTitle'), vMeta: $('vMeta'),
   vClose: $('vClose'), vPrev: $('vPrev'), vNext: $('vNext'),
@@ -239,15 +239,8 @@ el.shotBtn.onclick = () => guard(el.shotBtn, async () => {
   el.shotBtn.textContent = '拍摄中…';
   try {
     const r = await post('/api/capture');
-    el.lastShot.innerHTML = '';
-    if (r.thumbnail_b64) {
-      const img = new Image();
-      img.src = `data:image/jpeg;base64,${r.thumbnail_b64}`;
-      el.lastShot.appendChild(img);
-    }
-    const s = document.createElement('div');
-    s.innerHTML = `<b>${r.name}</b><br>${r.at}<br>已存相机 SD 卡`;
-    el.lastShot.appendChild(s);
+    // 缩略图不再单独占一块，拍完直接进相册（相册第一格就是最新一张）
+    el.shotHint.textContent = `已拍摄 ${r.name} · ${r.at} · 存于相机 SD 卡`;
     loadGallery();
   } finally {
     el.shotBtn.textContent = '拍照';

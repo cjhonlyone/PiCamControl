@@ -56,7 +56,19 @@ header {
 .banner.err { background: #40211e; color: #ffb0a6; border-bottom-color: #5e2f2a; }
 .hidden { display: none !important; }
 
-main { padding: 12px; display: grid; gap: 12px; max-width: 900px; margin: 0 auto; }
+/* 预览要尽量大，所以整页放宽；窄屏时 grid 退回单列，顺序即 DOM 顺序 */
+main {
+  padding: 12px;
+  display: grid;
+  gap: 12px;
+  max-width: 1400px;
+  margin: 0 auto;
+  grid-template-areas: "preview" "shoot" "tune" "gallery";
+}
+.preview-wrap { grid-area: preview; min-width: 0; }
+.shoot { grid-area: shoot; min-width: 0; }
+.tune  { grid-area: tune;  min-width: 0; }
+.gallery-wrap { grid-area: gallery; min-width: 0; }
 
 .stage {
   position: relative;
@@ -92,7 +104,7 @@ main { padding: 12px; display: grid; gap: 12px; max-width: 900px; margin: 0 auto
 
 .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
 
-.panel { display: grid; gap: 12px; }
+.stack { display: grid; gap: 12px; align-content: start; }
 
 fieldset {
   border: 1px solid var(--line);
@@ -105,9 +117,12 @@ legend { color: var(--muted); font-size: 12px; padding: 0 4px; }
 
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
+/* 主操作区不套 fieldset，省掉一圈边框和标题的高度 */
+.actions { display: grid; gap: 2px; }
+
 button {
   flex: 1 1 auto;
-  min-height: 44px;
+  min-height: 36px;
   min-width: 60px;
   padding: 0 14px;
   border: 1px solid var(--line);
@@ -115,8 +130,14 @@ button {
   background: #262b33;
   color: var(--fg);
   font-size: 15px;
+  line-height: 1.2;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+}
+/* 触摸屏上按钮压得太扁不好点，单独放宽到手指够用的高度 */
+@media (pointer: coarse) {
+  button { min-height: 42px; }
+  .chips button { min-height: 36px; }
 }
 button:active { background: #323844; }
 button:disabled { opacity: .45; cursor: default; }
@@ -125,7 +146,7 @@ button.danger  { background: #5c2a25; border-color: #7a3730; }
 button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.chips button { flex: 0 0 auto; min-height: 38px; font-size: 14px; }
+.chips button { flex: 0 0 auto; min-height: 30px; font-size: 14px; padding: 0 12px; }
 .chips button.active { background: #1e4b7a; border-color: var(--accent); }
 
 /* 只剩近/远两个键，长按连续步进时高亮 */
@@ -143,7 +164,7 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 }
 .params label { color: var(--muted); font-size: 13px; }
 .params select, .params input {
-  min-height: 40px;
+  min-height: 34px;
   background: #262b33;
   color: var(--fg);
   border: 1px solid var(--line);
@@ -160,11 +181,14 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
   gap: 6px;
   color: var(--muted);
   font-size: 13px;
-  flex: 1 1 100px;
+  /* 基准给够，窄屏才会整块换行；给小了三个挤在一行，"间隔"会被折成两行 */
+  flex: 1 1 132px;
+  white-space: nowrap;
 }
 .tl-inputs input {
-  width: 70px;
-  min-height: 40px;
+  width: 64px;
+  min-width: 0;
+  min-height: 34px;
   background: #262b33;
   color: var(--fg);
   border: 1px solid var(--line);
@@ -183,9 +207,6 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
   margin: 8px 0;
 }
 .tl-bar span { display: block; height: 100%; background: var(--accent); transition: width .3s; }
-
-.last-shot { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
-.last-shot img { width: 96px; border-radius: 4px; border: 1px solid var(--line); }
 
 /* ---------- 相册 ---------- */
 
@@ -266,7 +287,20 @@ button.shutter { background: #2d6b45; border-color: #3a8757; font-weight: 600; }
 }
 .viewer-nav button:disabled { opacity: .4; }
 
-@media (min-width: 720px) {
-  main { grid-template-columns: 1.2fr 1fr; align-items: start; }
-  .preview-wrap { position: sticky; top: 60px; }
+/* 宽屏：左列是"看和拍"（预览 → 开启预览/拍照 → 延时 → 相册），
+   右列是"调"（放大对焦 → 相机参数），整列贴在预览右边。
+   右列跨全部行，别给它 sticky —— grid 项的 sticky 容器就是自己那格，
+   加了不生效反而容易和相册叠在一起。 */
+@media (min-width: 860px) {
+  main {
+    grid-template-columns: minmax(0, 1.4fr) minmax(320px, 1fr);
+    grid-template-areas:
+      "preview tune"
+      "shoot   tune"
+      "gallery tune";
+    /* 右列比左列高时，多出来的高度要全部落在相册那一行，否则会撑开预览行，
+       预览和下面的按钮之间凭空多一大块空白 */
+    grid-template-rows: auto auto 1fr;
+    align-items: start;
+  }
 }
