@@ -498,9 +498,29 @@ async def timelapse_abort() -> dict[str, Any]:
 
 # ---------- 静态页 ----------
 
+class NoCacheStatic(StaticFiles):
+    """静态资源一律带 no-cache。
+
+    StaticFiles 默认只发 ETag / Last-Modified，不发 Cache-Control，浏览器于是
+    按"启发式新鲜度"（约为文件修改至今时长的 10%）自行缓存一段时间，期间连
+    条件请求都不发。实测踩到过：改完 app.js 重启服务、开一个全新的浏览器
+    profile 重新加载，跑的仍然是上一版脚本（传输 22061 字节，磁盘上是 23740）。
+    改前端时这会让人以为"改了没生效"，在手机上尤其难查。
+
+    no-cache 不是不缓存，是每次都带 ETag 回来问一句；没变就是个 304，几乎不花
+    流量。照片走的是各自接口里显式设的长缓存，不受这里影响。
+    """
+
+    async def get_response(self, path: str, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(STATIC_DIR / "index.html",
+                        headers={"Cache-Control": "no-cache"})
 
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", NoCacheStatic(directory=STATIC_DIR), name="static")
