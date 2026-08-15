@@ -35,16 +35,43 @@ worker = CameraWorker()
 gallery = Gallery(worker)
 timelapse = Timelapse(worker, gallery)
 
-# 观看者计数：无人看时自动停 LV，省电减少机身发热
+# 观看者计数：无人看时自动停 LV，省电减少机身发热。
+# _lv_lock 保护的不只是这个计数，还有紧随其后的开/关 LV 调用——只锁计数是不够的。
+# 刷新页面时"旧流关闭"和"新流建立"是两条互不相识的路径，若停和开能交错，就会
+# 出现停排在开后面执行、LV 被关掉而新流一帧都收不到的情况（表现为刷新几次后
+# 预览再也不来，30 秒后弹"预览流中断"）。
 _viewers = 0
-_viewers_lock = asyncio.Lock()
+_lv_lock = asyncio.Lock()
+
+# LV 代际号：每次有人明确要求开预览就 +1。排队中的"停 LV"靠它判断自己是否已经
+# 过期——刷新页面时旧流的收尾和新页面的开启是两条独立路径，没有它就会出现停
+# 排在开后面执行、刚开的预览被立刻关掉的情况。
+_lv_epoch = 0
+
+# 后台收尾任务。不留强引用会被 GC 提前回收
+_bg_tasks: set[asyncio.Task] = set()
+
+# 每条流最近一次把帧真正写出去的时刻。半开的 TCP 连接（手机息屏、掉 Wi-Fi）
+# 不会报错，服务端会一直卡在写 socket 上，观看者计数永远减不到 0，相机白开着
+# LV。所以除了"有没有人连着"，还要看"还在不在推进"。
+_stream_progress: dict[int, float] = {}
+_stream_id = 0
+
+# 所有连接都这么久没推进一帧，就认为没人在看了
+STALL_S = 25.0
+
+# 开着 LV 却一条流都没连上来，撑这么久就关掉
+NO_VIEWER_S = 20.0
+
 _caps_cache: dict[str, Any] | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     worker.start()
+    watchdog = asyncio.create_task(_stall_watchdog())
     yield
+    watchdog.cancel()
     try:
         timelapse.abort()
     except Exception:       # noqa: BLE001
@@ -133,26 +160,69 @@ async def set_param(name: str, body: ParamSet) -> dict[str, Any]:
 
 @app.post("/api/liveview/start")
 async def lv_start() -> dict[str, Any]:
-    return await _run(ops.start_liveview, worker)
+    global _lv_epoch
+    async with _lv_lock:
+        _lv_epoch += 1
+        return await _run(ops.start_liveview, worker)
 
 
 @app.post("/api/liveview/stop")
 async def lv_stop() -> dict[str, Any]:
-    return await _run(ops.stop_liveview, worker)
+    """关闭预览。
+
+    别人还在看时只关自己这一路，不去动相机——否则一个人点"关闭预览"会把所有
+    人的画面一起掐掉（实测日志里出现过）。前端点关闭时会先断开 <img> 的连接，
+    真正的停止由最后一个观看者断开时的收尾完成。
+    """
+    async with _lv_lock:
+        if _viewers > 0:
+            return {"lv_active": worker.snapshot()["lv_active"],
+                    "viewers": _viewers}
+        return await _run(ops.stop_liveview, worker)
 
 
-async def _mjpeg():
-    """MJPEG 流。按新帧推送，不重复推同一帧。"""
-    global _viewers
-    async with _viewers_lock:
-        _viewers += 1
-        first = _viewers == 1
-    try:
-        if first and not worker.snapshot()["lv_active"]:
+async def _ensure_lv_on() -> None:
+    """有人在看就保证 LV 是开着的。条件必须在锁内重新判断，不能沿用锁外的快照。"""
+    global _lv_epoch
+    async with _lv_lock:
+        _lv_epoch += 1
+        if _viewers > 0 and not worker.snapshot()["lv_active"]:
             try:
                 await asyncio.to_thread(ops.start_liveview, worker)
             except Exception as e:      # noqa: BLE001
                 log.warning("自动启动 LV 失败: %s", e)
+
+
+async def _maybe_stop_lv(epoch: int) -> None:
+    """最后一个观看者走了就停 LV。
+
+    epoch 是排队时的代际号：排队期间只要有人明确要求开预览（刷新页面就是这个
+    场景），代际号就变了，这次停止作废。否则会出现"停"排在"开"后面执行、
+    刚开的预览被立刻关掉、新流一帧都收不到的情况。
+    """
+    async with _lv_lock:
+        if epoch != _lv_epoch or _viewers > 0:
+            return
+        if timelapse.snapshot()["running"]:     # 延时任务在跑时不要动 LV
+            return
+        if not worker.snapshot()["lv_active"]:
+            return
+        try:
+            await asyncio.to_thread(ops.stop_liveview, worker)
+        except Exception:       # noqa: BLE001
+            pass
+
+
+async def _mjpeg():
+    """MJPEG 流。按新帧推送，不重复推同一帧。"""
+    global _viewers, _stream_id
+    # 事件循环是单线程的，这几行之间没有 await，计数不需要加锁
+    _viewers += 1
+    _stream_id += 1
+    sid = _stream_id
+    _stream_progress[sid] = time.monotonic()
+    try:
+        await _ensure_lv_on()
 
         seq = -1
         idle_since = time.monotonic()
@@ -171,16 +241,66 @@ async def _mjpeg():
                    b"Content-Type: image/jpeg\r\n"
                    b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n"
                    + data + b"\r\n")
+            # 能回到这里说明上一帧已经交给传输层了，客户端还在收
+            _stream_progress[sid] = time.monotonic()
     finally:
-        async with _viewers_lock:
-            _viewers -= 1
-            last = _viewers <= 0
-        # 延时任务在跑时不要动 LV
-        if last and not timelapse.snapshot()["running"]:
+        _viewers -= 1
+        _stream_progress.pop(sid, None)
+        # 收尾多半跑在"客户端已断开、任务已被取消"的上下文里，此时任何 await
+        # 都会立刻再抛一次 CancelledError——原来把停 LV 直接写在这儿，结果是
+        # 最后一个观看者走了 LV 也停不掉。所以这里只做同步的事，停 LV 丢给一个
+        # 独立任务。
+        if _viewers <= 0:
             try:
-                await asyncio.to_thread(ops.stop_liveview, worker)
-            except Exception:       # noqa: BLE001
+                task = asyncio.get_running_loop().create_task(
+                    _maybe_stop_lv(_lv_epoch))
+                _bg_tasks.add(task)             # 不留引用会被 GC 掉
+                task.add_done_callback(_bg_tasks.discard)
+            except RuntimeError:                # 事件循环已经关了
                 pass
+
+
+async def _stall_watchdog() -> None:
+    """没人真在看时把 LV 关掉的兜底。管两种收尾都够不着的情况：
+
+    1. 半开连接：客户端不响地断了（手机息屏、掉 Wi-Fi），生成器阻塞在写 socket
+       上，TCP 要十几分钟才放弃，收尾根本不跑，观看者计数一直下不来。
+    2. 只调了 /api/liveview/start 却没人连上来（开了预览就把页面关了）。
+
+    两种都表现为相机白开着 LV 发热耗电。连接本身留给 TCP 自己去超时。
+    """
+    idle_since: float | None = None
+    while True:
+        await asyncio.sleep(5.0)
+        try:
+            now = time.monotonic()
+            if (not worker.snapshot()["lv_active"]
+                    or timelapse.snapshot()["running"]):
+                idle_since = None
+                continue
+
+            async with _lv_lock:
+                if not _stream_progress:
+                    idle_since = idle_since or now
+                    if now - idle_since <= NO_VIEWER_S:
+                        continue
+                    log.info("开着 LV 但 %.0f 秒无人连接，停 LV", NO_VIEWER_S)
+                elif any(now - t < STALL_S for t in _stream_progress.values()):
+                    idle_since = None
+                    continue
+                else:
+                    idle_since = None
+                    log.warning("%d 条预览连接均已停止推进 %.0f 秒，停 LV",
+                                len(_stream_progress), STALL_S)
+                try:
+                    await asyncio.to_thread(ops.stop_liveview, worker)
+                except Exception:       # noqa: BLE001
+                    pass
+                idle_since = None
+        except asyncio.CancelledError:
+            raise
+        except Exception:               # noqa: BLE001
+            log.exception("预览看门狗异常")
 
 
 @app.get("/stream.mjpg")

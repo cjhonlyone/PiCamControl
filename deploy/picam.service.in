@@ -19,8 +19,12 @@ Group=__RUN_USER__
 SupplementaryGroups=plugdev
 WorkingDirectory=__APP_DIR__
 Environment=PYTHONUNBUFFERED=1
+# --timeout-graceful-shutdown：MJPEG 是长连接，uvicorn 默认会一直等它自己断，
+# 结果每次重启都耗到 TimeoutStopSec 被 SIGKILL，lifespan 的收尾（关 LV、断相机）
+# 根本跑不到，机身就被撂在反光镜抬起的状态里。给它一个上限，到点强行断流。
 ExecStart=__APP_DIR__/.venv/bin/python -m uvicorn picam.app:app \
-    --host 0.0.0.0 --port __PORT__ --log-level info
+    --host 0.0.0.0 --port __PORT__ --log-level info \
+    --timeout-graceful-shutdown 5
 
 Restart=on-failure
 RestartSec=5

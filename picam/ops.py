@@ -151,6 +151,12 @@ def liveview_prohibit_reason(worker: CameraWorker) -> str | None:
 
 
 def start_liveview(worker: CameraWorker) -> dict[str, Any]:
+    # 已经开着就直接返回。重复下发 viewfinder=1 本身没坏处，但下面会把放大档位
+    # 复位成全画面——多标签页、刷新页面时每次都会触发，正在放大对焦的人画面
+    # 会突然跳回去。所以做成幂等的。
+    if worker._lv_active:
+        return {"lv_active": True}
+
     reason = liveview_prohibit_reason(worker)
     if reason:
         raise RuntimeError(f"相机拒绝开启实时预览：{reason}")

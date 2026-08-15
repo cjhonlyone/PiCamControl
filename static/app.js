@@ -72,8 +72,25 @@ async function guard(btn, fn) {
 
 // ---------- 预览 ----------
 
+/** MJPEG 断得不响：手机息屏、切后台、Wi-Fi 抖一下，TCP 会变成半开，服务端往
+ *  socket 里写不报错，浏览器就永远停在最后一帧——onerror 根本不触发，顶栏那个
+ *  fps 又是服务端自己数的，看着一切正常，画面却是死的。所以自己数帧：
+ *  multipart 流每来一帧 <img> 触发一次 load，超过 STALL_MS 没新帧就重连。 */
+const STALL_MS = 6000;
+const STALL_RETRIES = 3;
+let framesSeen = 0;       // 本页累计帧数，>=2 才说明这个浏览器会逐帧报 load
+let lastFrameAt = 0;
+let stallRetries = 0;
+
+el.preview.onload = () => {
+  framesSeen += 1;
+  lastFrameAt = Date.now();
+  stallRetries = 0;
+};
+
 function showStream() {
   // 加时间戳避免浏览器复用旧的 multipart 连接
+  lastFrameAt = Date.now();
   el.preview.src = `/stream.mjpg?t=${Date.now()}`;
   el.preview.classList.add('live');
   el.placeholder.classList.add('hidden');
@@ -89,8 +106,49 @@ function hideStream() {
   lvOn = false;
 }
 
+/** 画面卡住就自动重连。只在浏览器确实逐帧报 load 时才敢判——否则会误判成
+ *  一直卡着，每隔几秒白重连一次。服务端自己没在出帧的情况也不算客户端卡住。 */
+function checkStall(c) {
+  if (!lvOn || framesSeen < 2) return;
+  if (!c.lv_active || !c.fps) return;
+  if (Date.now() - lastFrameAt < STALL_MS) return;
+  if (stallRetries >= STALL_RETRIES) {
+    hideStream();
+    banner('预览反复中断，请检查网络后重新开启', true);
+    return;
+  }
+  stallRetries += 1;
+  banner(`预览卡住，正在重连（第 ${stallRetries} 次）`);
+  showStream();
+}
+
+/** 切后台时浏览器会把定时器压到几乎不跑，但 MJPEG 连接还占着，相机就一直
+ *  白开着 LV 发热耗电。主动断开，回前台自动接上（服务端见到第一个观看者会
+ *  自己把 LV 打开，不用再发一次 start）。给点宽限，免得随手切一下就掉。 */
+const HIDE_GRACE_MS = 15000;
+let hideTimer = null;
+let resumeOnShow = false;
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (!lvOn) return;
+    hideTimer = setTimeout(() => {
+      if (!document.hidden || !lvOn) return;
+      resumeOnShow = true;
+      hideStream();
+    }, HIDE_GRACE_MS);
+  } else {
+    clearTimeout(hideTimer);
+    if (resumeOnShow) {
+      resumeOnShow = false;
+      showStream();
+    }
+  }
+});
+
 el.lvBtn.onclick = () => guard(el.lvBtn, async () => {
   if (lvOn) {
+    resumeOnShow = false;
     hideStream();
     await post('/api/liveview/stop');
   } else {
@@ -258,8 +316,25 @@ const PARAM_LABELS = {
 };
 
 async function loadParams() {
-  const p = await api('/api/params');
+  renderParams(await api('/api/params'));
+}
+
+/** name -> 显示值的那个节点（select 或 span），供原地刷新用 */
+let paramNodes = {};
+let paramSig = '';
+
+/** 只读/有没有选项列表 这些"形态"变了才需要重画整块。开关 LV 时机身会翻转
+ *  好几个参数的 readonly（见 docs/hardware-findings.md 3.10），必须跟着变。 */
+function paramsSignature(p) {
+  return Object.entries(p)
+    .map(([k, d]) => `${k}:${d.readonly ? 1 : 0}:${d.choices ? d.choices.length : 0}`)
+    .join('|');
+}
+
+function renderParams(p) {
   el.params.innerHTML = '';
+  paramNodes = {};
+  paramSig = paramsSignature(p);
   for (const [name, d] of Object.entries(p)) {
     const wrap = document.createElement('div');
     wrap.className = 'p';
@@ -272,6 +347,7 @@ async function loadParams() {
       span.className = 'ro';
       span.textContent = d.readonly ? `${d.value}（只读）` : String(d.value);
       wrap.appendChild(span);
+      paramNodes[name] = span;
     } else {
       const sel = document.createElement('select');
       for (const c of d.choices) {
@@ -287,8 +363,26 @@ async function loadParams() {
         if (name === 'shutterspeed' || name === 'imagequality') loadParams();
       });
       wrap.appendChild(sel);
+      paramNodes[name] = sel;
     }
     el.params.appendChild(wrap);
+  }
+}
+
+/** LV 开着时快门/光圈变成只读，且读到的是**实时测光值**而不是设定值
+ *  （docs/hardware-findings.md 3.10）。也就是说天一暗它就该自己变——之前不变
+ *  只是因为参数只在页面加载时读了一次。这里定期原地刷新数值：不重建 DOM，
+ *  否则正在操作的下拉框会被收起来；正在操作的那一项也跳过。 */
+function updateParamValues(p) {
+  if (paramsSignature(p) !== paramSig) { renderParams(p); return; }
+  for (const [name, d] of Object.entries(p)) {
+    const node = paramNodes[name];
+    if (!node || node === document.activeElement) continue;
+    if (node.tagName === 'SELECT') {
+      if (node.value !== String(d.value)) node.value = d.value;
+    } else {
+      node.textContent = d.readonly ? `${d.value}（只读）` : String(d.value);
+    }
   }
 }
 
@@ -429,6 +523,10 @@ let dataLoaded = false;
 let dataLoading = false;
 let nextDataTry = 0;
 
+// 读一次参数约 12ms，2 秒一次对相机线程的挤占可以忽略
+const PARAM_REFRESH_MS = 2000;
+let nextParamRefresh = 0;
+
 async function loadCameraData() {
   if (dataLoaded || dataLoading || Date.now() < nextDataTry) return;
   dataLoading = true;
@@ -465,11 +563,22 @@ async function poll() {
     } else {
       banner(null);
     }
-    // 服务端可能已停 LV（如延时任务接管），同步 UI
-    if (lvOn && !c.lv_active && !s.timelapse.running) hideStream();
+    // 服务端可能已停 LV（如延时任务接管、别处关掉了），同步 UI 并说明原因，
+    // 否则画面无声无息变回"预览未开启"，看着像自己坏了
+    if (lvOn && !c.lv_active && !s.timelapse.running) {
+      hideStream();
+      banner('预览已被停止（可能是其他设备关闭的），可重新开启');
+    } else {
+      checkStall(c);
+    }
 
     renderTimelapse(s.timelapse);
     if (c.connected) loadCameraData();
+    // LV 期间快门/光圈是实时测光读数，得定期回读才看得出它在变
+    if (dataLoaded && c.lv_active && Date.now() >= nextParamRefresh) {
+      nextParamRefresh = Date.now() + PARAM_REFRESH_MS;
+      api('/api/params').then(updateParamValues).catch(() => { /* 下轮再说 */ });
+    }
   } catch (e) {
     banner(`服务不可达: ${e.message}`, true);
   }
