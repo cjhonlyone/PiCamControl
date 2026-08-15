@@ -1,6 +1,14 @@
 'use strict';
 
-const $ = (id) => document.getElementById(id);
+/** 按 id 取元素。在 HTML 里把用不上的控件注释掉是很自然的裁剪方式（"延后开始"
+ *  一直填 0 就没必要占一格），不该因此让整个页面挂掉——缺了就记下来，启动时
+ *  统一提示一次，而不是等某个回调跑到 null.value 才炸。 */
+const missingEls = [];
+const $ = (id) => {
+  const n = document.getElementById(id);
+  if (!n) missingEls.push(id);
+  return n;
+};
 const el = {
   model: $('model'), batt: $('batt'), fps: $('fps'), dot: $('dot'),
   banner: $('banner'), stage: $('stage'), preview: $('preview'),
@@ -429,30 +437,42 @@ function updateParamValues(p) {
 
 // ---------- 延时 ----------
 
-el.tlStart.onclick = () => guard(el.tlStart, async () => {
-  await post('/api/timelapse/start', {
-    interval: +el.tlInterval.value,
-    count: +el.tlCount.value,
-    delay: +el.tlDelay.value,
-  });
-});
+/** 数字输入框的当前值；控件在 HTML 里被注释掉了就用默认值。
+ *  控件存在但填了空/乱填时**不**兜底，原样送给服务端去校验——那是用户填错，
+ *  悄悄替换成默认值只会让人以为自己填的生效了。 */
+const numInput = (node, dflt) => (node ? Number(node.value) : dflt);
 
-el.tlPause.onclick = () => guard(el.tlPause, async () => {
+/** 元素可能被注释掉，所以事件绑定也得挡一下：直接写 el.x.onclick = ...
+ *  在元素缺失时会在加载阶段抛错，整个 app.js 后面的代码全都不会执行
+ *  （表现是预览、对焦、相册一起失灵），比少一个按钮严重得多。 */
+const onClick = (node, fn) => { if (node) node.onclick = fn; };
+
+onClick(el.tlStart, () => guard(el.tlStart, async () => {
+  await post('/api/timelapse/start', {
+    interval: numInput(el.tlInterval, 10),
+    count: numInput(el.tlCount, 60),
+    // 延后开始缺省就是不延后，与服务端的 default=0 一致
+    delay: numInput(el.tlDelay, 0),
+  });
+}));
+
+onClick(el.tlPause, () => guard(el.tlPause, async () => {
   const s = await api('/api/timelapse');
   await post(s.paused ? '/api/timelapse/resume' : '/api/timelapse/pause');
-});
+}));
 
-el.tlAbort.onclick = () => guard(el.tlAbort, async () => {
+onClick(el.tlAbort, () => guard(el.tlAbort, async () => {
   await post('/api/timelapse/abort');
-});
+}));
 
 let lastTakenSeen = 0;
 
 function renderTimelapse(t) {
-  el.tlPause.disabled = !t.running;
-  el.tlAbort.disabled = !t.running;
-  el.tlStart.disabled = t.running;
-  el.tlPause.textContent = t.paused ? '继续' : '暂停';
+  // 这块每 1.5s 被 poll() 调一次，缺个元素就会把整轮状态刷新（含预览健康检查）
+  // 一起带崩，所以逐个挡
+  if (el.tlPause) { el.tlPause.disabled = !t.running; el.tlPause.textContent = t.paused ? '继续' : '暂停'; }
+  if (el.tlAbort) el.tlAbort.disabled = !t.running;
+  if (el.tlStart) el.tlStart.disabled = t.running;
 
   // 延时又拍了新的，刷一下相册（查看大图时不打断）
   if (t.taken !== lastTakenSeen) {
@@ -460,6 +480,7 @@ function renderTimelapse(t) {
     if (t.taken > 0 && viewerIdx < 0) loadGallery();
   }
 
+  if (!el.tlStatus) return;
   if (!t.running && !t.taken) { el.tlStatus.textContent = '未运行'; return; }
   const pct = t.planned ? Math.round(t.taken / t.planned * 100) : 0;
   let html = `<div class="tl-bar"><span style="width:${pct}%"></span></div>`;
@@ -468,7 +489,9 @@ function renderTimelapse(t) {
   if (t.running && t.next_in != null) {
     html += t.paused ? ' · <b>已暂停</b>' : ` · 下一张 <b>${t.next_in}s</b>`;
   }
-  if (t.finish_eta) html += `<br>预计结束 ${t.finish_eta.replace('T', ' ')}`;
+  // 跑完之后 finish_eta 还在，但那时它已经是过去时刻了，继续显示"预计结束"
+  // 会让人以为任务还没完
+  if (t.running && t.finish_eta) html += `<br>预计结束 ${t.finish_eta.replace('T', ' ')}`;
   if (t.last_error) html += `<br><span style="color:#ffb0a6">最近错误: ${t.last_error}</span>`;
   el.tlStatus.innerHTML = html;
 }
@@ -626,6 +649,11 @@ async function poll() {
 }
 
 function init() {
+  if (missingEls.length) {
+    // 只在控制台提示：注释掉控件通常是有意为之，不该在界面上弹红条吓人
+    console.warn('页面里没有这些元素（HTML 中被注释掉了？相应功能已跳过）:',
+                 missingEls.join(', '));
+  }
   renderStepRow();
   poll();
   setInterval(poll, 1500);
