@@ -4,9 +4,11 @@
 默认只读：连接相机、导出完整 config 树、检查关键功能是否存在。
 --live 会实际启动 LiveView，实测帧率、放大档位与对焦驱动（会抬起反光镜）。
 
-用法:
-    .venv/bin/python probe.py
-    .venv/bin/python probe.py --live
+用法（从任意目录）:
+    .venv/bin/python tools/probe.py
+    .venv/bin/python tools/probe.py --live
+
+输出默认写到仓库根：probe_report.json 与 probe_frames/（都已 gitignore）。
 """
 import argparse
 import hashlib
@@ -16,6 +18,9 @@ import time
 from pathlib import Path
 
 import gphoto2 as gp
+
+# 产物锚定到仓库根，不跟着 cwd 跑
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # 关注的功能点：探测结果决定前端点亮哪些功能
 FEATURES = {
@@ -124,7 +129,7 @@ def probe_liveview(camera, report, outdir):
     try:
         while time.monotonic() - t0 < 5.0:
             cf = camera.capture_preview()
-            # CameraFile 必须存活到拷贝完成，否则读到已释放内存（见 HARDWARE_FINDINGS 3.2）
+            # CameraFile 必须存活到拷贝完成，否则读到已释放内存（见 docs/hardware-findings.md 3.2）
             data = bytes(cf.get_data_and_size())
             del cf
             sizes.append(len(data))
@@ -221,7 +226,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true",
                     help="实测 LiveView（会抬起反光镜）")
-    ap.add_argument("-o", "--out", default="probe_report.json")
+    ap.add_argument("-o", "--out", default=str(REPO_ROOT / "probe_report.json"))
     args = ap.parse_args()
 
     gp.check_result(gp.use_python_logging())
@@ -270,7 +275,7 @@ def main():
         report["support"] = support
 
         if args.live:
-            probe_liveview(camera, report, Path("probe_frames"))
+            probe_liveview(camera, report, REPO_ROOT / "probe_frames")
         else:
             print("\n（加 --live 可实测 LiveView 与放大对焦）")
 

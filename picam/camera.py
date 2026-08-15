@@ -3,7 +3,7 @@
 libgphoto2 的 camera handle **不是线程安全的**，所有操作必须串行化到本模块
 的单一线程。外部只能通过 submit() 投递命令，绝不直接碰 gp.Camera。
 
-实测行为依据见 HARDWARE_FINDINGS.md。
+实测行为依据见 docs/hardware-findings.md。
 """
 from __future__ import annotations
 

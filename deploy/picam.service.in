@@ -1,26 +1,29 @@
+# 模板文件：占位符由 deploy/install.sh 按实际安装路径与用户替换后生成
+# /etc/systemd/system/picam.service。不要直接安装本文件。
 [Unit]
 Description=PiCamControl - gphoto2 相机 Web 遥控
 Documentation=https://github.com/local/PiCamControl
 After=network-online.target
 Wants=network-online.target
-# 与旧服务互斥：两者都会独占相机 USB 会话
+# 与旧服务互斥：两者都会独占相机 USB 会话。该单元不存在时 systemd 会忽略这行
 Conflicts=aircraft-camera.service
+# 相机可能在启动时没插上/没开机，允许无限重试而不被 systemd 判定为反复失败。
+# 这个键在 [Unit] 里才生效，写在 [Service] 会被静默忽略（systemd-analyze verify 会报）
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
+User=__RUN_USER__
+Group=__RUN_USER__
 # libgphoto2 需要 plugdev 才能拿到相机 USB 设备节点的写权限
 SupplementaryGroups=plugdev
-WorkingDirectory=/home/ubuntu/PiCamControl
+WorkingDirectory=__APP_DIR__
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/ubuntu/PiCamControl/.venv/bin/python -m uvicorn picam.app:app \
-    --host 0.0.0.0 --port 8080 --log-level info
+ExecStart=__APP_DIR__/.venv/bin/python -m uvicorn picam.app:app \
+    --host 0.0.0.0 --port __PORT__ --log-level info
 
 Restart=on-failure
 RestartSec=5
-# 相机可能在启动时没插上/没开机，允许无限重试而不被 systemd 判定为反复失败
-StartLimitIntervalSec=0
 
 # 拍照与取帧都在单线程里排队，给足停止时间做完当前一张
 TimeoutStopSec=30

@@ -163,7 +163,7 @@ function renderZoom() {
 // ---------- 对焦驱动 ----------
 
 /** 实测 D7200：|steps| <= 6 一定被拒(-113)，7~9 只有一个方向能用，
- *  >= 10 双向稳定。所以最小档位放 10，不要更小。见 HARDWARE_FINDINGS 3.12。 */
+ *  >= 10 双向稳定。所以最小档位放 10，不要更小。见 docs/hardware-findings.md 3.12。 */
 const FOCUS_STEPS = [10, 25, 50, 200, 1000];
 let focusStep = 50;
 

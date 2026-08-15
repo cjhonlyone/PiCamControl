@@ -1,7 +1,7 @@
 """相机操作。
 
 每个函数都是投递给 CameraWorker 的一个动作，本身不碰线程。
-硬件行为依据 HARDWARE_FINDINGS.md，实测过的坑都在注释里标了。
+硬件行为依据 docs/hardware-findings.md，实测过的坑都在注释里标了。
 """
 from __future__ import annotations
 
@@ -247,7 +247,7 @@ def autofocus(worker: CameraWorker) -> dict[str, Any]:
 # 实测：manualfocusdrive 仅在此模式下可用
 MF_REQUIRED_AFFOCUS = "Single-servo AF"
 
-# 机身能接受的最小对焦步长（实测，见 HARDWARE_FINDINGS 3.12）
+# 机身能接受的最小对焦步长（实测，见 docs/hardware-findings.md 3.12）
 MIN_FOCUS_STEP = 10
 
 
@@ -286,7 +286,7 @@ def manual_focus(worker: CameraWorker, steps: int) -> dict[str, Any]:
     真机验证：加上 set_changed 后连续两次下发相同的 100 均成功。
 
     步长下限是机身定的：实测 |steps| <= 6 一定报 -113，7~9 只有一个方向能用，
-    >= 10 双向稳定（见 HARDWARE_FINDINGS 3.12）。小于 10 的直接挡掉，
+    >= 10 双向稳定（见 docs/hardware-findings.md 3.12）。小于 10 的直接挡掉，
     否则用户会看到"已到行程末端"这种完全不对的提示。
     """
     if steps == 0:

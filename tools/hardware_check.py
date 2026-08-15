@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
-"""CameraWorker 真机集成测试（不涉及 Web 层）。
+"""CameraWorker 真机自检（不涉及 Web 层）。
 
 验证：连接、能力探测、LV 启停、取帧、放大档位、AF 区域、手动对焦步进。
+
+会真的驱动相机（抬反光镜、动对焦马达），所以刻意不叫 test_*.py——
+避免 pytest 自动收集后在 CI 里去碰硬件。
+
+用法（从任意目录）:
+    .venv/bin/python tools/hardware_check.py
 """
 import logging
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, ".")
+# 从任意 cwd 都能跑：把仓库根加进 import 路径
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from picam import ops
 from picam.camera import CameraWorker
 

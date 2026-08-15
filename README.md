@@ -3,8 +3,9 @@
 树莓派上的 gphoto2 相机 Web 遥控。手机/电脑连同一局域网即可打开网页，实时预览、
 放大对焦、拍照、跑延时。照片只留在相机 SD 卡上，不下载到树莓派。
 
-已在 **Nikon D7200** 上逐项实测通过。所有实测数据见 [HARDWARE_FINDINGS.md](HARDWARE_FINDINGS.md)，
-需求与设计见 [REQUIREMENTS.md](REQUIREMENTS.md)。
+已在 **Nikon D7200** 上逐项实测通过。所有实测数据见 [docs/hardware-findings.md](docs/hardware-findings.md)，
+需求与设计见 [docs/requirements.md](docs/requirements.md)，上游示例与 issue 出处见
+[docs/references.md](docs/references.md)。
 
 ## 功能
 
@@ -22,7 +23,7 @@
 ## 快速开始
 
 ```bash
-cd /home/ubuntu/PiCamControl
+git clone <repo> PiCamControl && cd PiCamControl
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 .venv/bin/python -m uvicorn picam.app:app --host 0.0.0.0 --port 8080
@@ -33,10 +34,12 @@ python3 -m venv .venv
 ### 开机自启
 
 ```bash
-./deploy/install.sh
+./deploy/install.sh          # 换端口：PORT=9000 ./deploy/install.sh
 ```
 
-脚本会先停掉抢相机的 `aircraft-camera.service`，再装 `picam.service` 并设为开机自启。
+安装路径和运行用户由脚本自己推导（仓库在哪就装哪，用当前用户跑），不写死在单元文件里；
+`deploy/picam.service.in` 是模板，渲染后才落到 `/etc/systemd/system/picam.service`。
+脚本还会先停掉抢相机的 `aircraft-camera.service`（若存在），再设为开机自启。
 
 ```bash
 sudo systemctl status picam      # 看状态
@@ -73,14 +76,15 @@ sudo systemctl restart picam     # 重启
 | `picam/gallery.py` | 本次会话的照片索引、缩略图缓存、RAW 内嵌预览抽取 |
 | `picam/app.py` | FastAPI 路由、MJPEG 流、坐标换算 |
 | `static/` | 前端单页（手机优先） |
-| `probe.py` | 相机能力探测，输出 `probe_report.json` |
-| `test_worker.py` | 接真机的核心层集成测试（不经 Web） |
-| `deploy/` | systemd 单元与安装脚本 |
-| `ex/` | python-gphoto2 官方示例与 issue 摘录，参考用 |
+| `deploy/` | systemd 单元模板与安装脚本 |
+| `docs/` | 硬件实测结论、需求与设计、参考资料出处 |
+| `tools/probe.py` | 相机能力探测，输出 `probe_report.json` |
+| `tools/hardware_check.py` | 接真机的核心层自检（不经 Web） |
+| `third_party/` | 上游示例与网页存档，本地参考用，**不入库**（见 `docs/references.md`） |
 
 ## 踩过的坑
 
-这些都是实测踩出来的，改代码前建议先读一遍，`HARDWARE_FINDINGS.md` 有完整记录。
+这些都是实测踩出来的，改代码前建议先读一遍，`docs/hardware-findings.md` 有完整记录。
 
 - **CameraFile 的生命周期**：`get_data_and_size()` 返回的是内部缓冲区的视图。
   写成 `bytes(cam.capture_preview().get_data_and_size())` 会读到已释放内存——拿到的
@@ -117,7 +121,7 @@ sudo systemctl restart picam     # 重启
 ### 自动对焦当前不可用（待现场确认）
 
 `autofocusdrive` 在本机当前配置下几乎总是返回 `-1`，四种 `liveviewaffocus` 模式
-都试过，见 `HARDWARE_FINDINGS.md` 3.8。**最可能是镜头上的 AF/M 开关拨在 M**，
+都试过，见 `docs/hardware-findings.md` 3.8。**最可能是镜头上的 AF/M 开关拨在 M**，
 机身此时无法驱动对焦马达；也可能是夜景反差不足。机身对这两种情况都只回 `-1`，
 软件侧无法区分，也无法远程读到镜头开关的位置。
 

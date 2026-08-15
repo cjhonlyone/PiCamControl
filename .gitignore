@@ -12,9 +12,9 @@ logs/
 probe_report.json
 probe_frames/
 
-# 参考资料里的大体积网页存档（保留 ex/*.py 与 ex/out*.txt）
-ex/*.html
-pg112.html
+# 第三方参考资料：上游示例代码（LGPL-3.0）与网页存档，只留本地不入库。
+# 链接与用途见 docs/references.md
+third_party/
 
 # 本地配置
 config.local.json

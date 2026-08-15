@@ -9,6 +9,7 @@ import base64
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import gphoto2 as gp
@@ -26,7 +27,8 @@ from .gallery import Gallery
 
 log = logging.getLogger(__name__)
 
-STATIC_DIR = "static"
+# 静态目录按包的位置定位，不依赖启动时的 cwd——否则换个目录起 uvicorn 就 404
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 BOUNDARY = "picamframe"
 
 worker = CameraWorker()
@@ -352,7 +354,7 @@ async def timelapse_abort() -> dict[str, Any]:
 
 @app.get("/")
 async def index() -> FileResponse:
-    return FileResponse(f"{STATIC_DIR}/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
