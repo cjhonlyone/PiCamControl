@@ -37,6 +37,21 @@ TRIGGER_EVENT_TIMEOUT = 8.0
 # 给得比它宽——否则会误判成"线程卡死"（实测按 18s 设，第一张必然三连超时）。
 FIRST_SHOT_TIMEOUT = 60.0
 
+# 撞上"线程卡死"后，等看门狗复位 USB 并重连的上限。跑几百张的长任务不该为
+# 机身一次抽风整个作废，所以先等自愈；实测复位后 0.21s 解开、第一次 init 就
+# 成功，给到 120s 是留足重连退避（最长一轮 30s）的余量。
+RECOVER_WAIT = 120.0
+
+# 连丢多少张就升一级处理。连续丢帧有三种成因，处理方式完全不同，而返回值
+# 都是 -1，从外面分不开，只能按"连丢了多少张"逐级加码：
+#   缓冲满         —— 会自愈，丢一两张就缓过来，什么都不用做；
+#   上次 I/O 没取走 —— 不会自愈（见 3.17），排空事件能治；
+#   会话已作废     —— 排空也没用，只有重建会话能治（见 3.20）；
+#   机身真的不干了 —— 上面都试过还是不接，就别再空转了，停下来说清楚。
+DRAIN_AFTER_DROPS = 3
+RECONNECT_AFTER_DROPS = 9
+GIVEUP_AFTER_DROPS = 30
+
 
 def drain_events_inline(cam: gp.Camera, max_s: float = 6.0) -> int:
     """排空机身事件队列。已在相机线程内时用这个，别再 submit（会自锁）。"""
@@ -364,6 +379,16 @@ class Timelapse:
             "recent": [vars(x) for x in s.shots[-12:]],
         }
 
+    def _wait_recover(self, max_s: float) -> bool:
+        """等相机线程自愈（看门狗复位 USB -> 重连）。返回是否等到了。"""
+        end = time.monotonic() + max_s
+        while time.monotonic() < end and not self._stop.is_set():
+            st = self._worker.snapshot()
+            if st.get("connected") and not st.get("stuck"):
+                return True
+            self._stop.wait(2.0)
+        return False
+
     def _run(self) -> None:
         cfg = self._cfg
         assert cfg is not None
@@ -404,6 +429,7 @@ class Timelapse:
 
         next_at = time.monotonic()
         s.next_at = next_at
+        consec_drop = 0
         eta = datetime.now() + timedelta(seconds=cfg.interval * (s.planned or 0))
         s.finish_eta = eta.isoformat(timespec="seconds")
 
@@ -428,13 +454,43 @@ class Timelapse:
             try:
                 r = capture_fast(self._worker, first=(s.taken == 0))
                 if r is None:
-                    # 机身缓冲满，这一张没拍成。不算错误——它会自己缓过来，
-                    # 记个数让用户知道设的间隔超出机身能力了
+                    # 这一张机身没接。成因见 DRAIN_AFTER_DROPS 上面那段：三种
+                    # 情况返回值都是 -1，分不开，所以按连丢张数逐级加码。
+                    # 光排空是不够的——实测 USB 复位之后连丢 46 张、期间排空 3
+                    # 次全无效，taken 一张没涨，而界面还在说"间隔偏短"，把人往
+                    # 完全错误的方向引。那种状态只有重建会话能解开。
                     s.dropped += 1
-                    s.last_error = (f"机身跟不上，已丢 {s.dropped} 张"
-                                    f"（间隔 {cfg.interval:.1f}s 偏短）")
+                    consec_drop += 1
+                    if consec_drop >= GIVEUP_AFTER_DROPS:
+                        s.last_error = (f"机身连续 {consec_drop} 张没接，"
+                                        f"排空事件与重建会话都无效，任务已停止")
+                        log.error("%s", s.last_error)
+                        break
+                    if consec_drop % RECONNECT_AFTER_DROPS == 0:
+                        ok = False
+                        try:
+                            ok = self._worker.force_reconnect()
+                        except Exception as e:      # noqa: BLE001
+                            log.warning("重建会话失败: %s", e)
+                        log.warning("连丢 %d 张，重建相机会话%s",
+                                    consec_drop, "成功" if ok else "失败")
+                        s.last_error = (f"机身连续 {consec_drop} 张没接，"
+                                        f"已重建相机会话")
+                    elif consec_drop % DRAIN_AFTER_DROPS == 0:
+                        try:
+                            n = drain_events(self._worker, max_s=4.0)
+                            log.info("连丢 %d 张，排空 %d 个事件后重试",
+                                     consec_drop, n)
+                        except Exception:       # noqa: BLE001
+                            pass
+                        s.last_error = (f"机身连续 {consec_drop} 张没接，"
+                                        f"已排空事件重试")
+                    else:
+                        s.last_error = (f"机身跟不上，已丢 {s.dropped} 张"
+                                        f"（间隔 {cfg.interval:.1f}s 偏短）")
                     next_at += cfg.interval
                     continue
+                consec_drop = 0
                 r["raw_pair"] = raw_pair
                 shot.path = r["path"]
                 s.taken = seq
@@ -447,13 +503,26 @@ class Timelapse:
                 shot.error = str(e)
                 s.last_error = str(e)
                 log.error("第 %d 张失败: %s", seq, e)
-                # 相机线程卡死时重试没有意义——每次都只是再等一个超时，任务会
-                # 永远停在这一张上（实测：卡在第 50 张，每 92 秒重试一次，无限
-                # 循环）。这种情况直接收工，把原因留在 last_error 里。
+                # 相机线程卡死时干等重试没有意义——每次都只是再等一个超时。
+                # 但现在 CameraWorker 有看门狗会复位 USB 把卡住的调用打断并
+                # 重连（见 camera._watchdog_loop），所以先给它一段时间自愈：
+                # 救回来就接着拍，几百张的任务不该为机身一次抽风整个作废。
                 if self._worker.snapshot().get("stuck"):
-                    s.last_error = ("相机线程卡死，任务已停止。"
+                    if self._wait_recover(RECOVER_WAIT):
+                        log.warning("相机已自动恢复，任务继续")
+                        # 被打断的那次拍摄多半在机身里留了未取事件，不排空
+                        # 下一张会一直报 -110（见 3.17）
+                        try:
+                            drain_events(self._worker, max_s=4.0)
+                        except Exception:       # noqa: BLE001
+                            pass
+                        s.last_error = None
+                        s.shots.append(shot)
+                        next_at = time.monotonic()
+                        continue
+                    s.last_error = ("相机线程卡死且自动恢复失败，任务已停止。"
                                     "请重启服务后再继续")
-                    log.error("相机线程卡死，终止延时任务")
+                    log.error("相机线程卡死且自动恢复失败，终止延时任务")
                     s.shots.append(shot)
                     break
                 # -110 表示机身还惦记着上一次没取走的 I/O，且**不会自愈**——

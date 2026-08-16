@@ -7,10 +7,13 @@ libgphoto2 的 camera handle **不是线程安全的**，所有操作必须串�
 """
 from __future__ import annotations
 
+import fcntl
 import logging
+import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -41,6 +44,27 @@ FATAL_CODES = {
     gp.GP_ERROR_IO_USB_FIND,
     gp.GP_ERROR_TIMEOUT,
 }
+
+# ---------- 卡死自救 ----------
+#
+# libgphoto2 里没有任何超时。机身若一直回"忙"，`trigger_capture` 会在驱动内部
+# **无限轮询**：实测一次卡了 15 分钟仍在轮询（内核栈停在 hrtimer_nanosleep，
+# 每秒约 28 次自愿上下文切换，说明机身一直在正常应答"忙"，不是掉线）。而
+# Python 无法中断阻塞在 C 调用里的线程，`submit()` 的超时只能让调用方放弃，
+# 于是相机线程被永久独占、整个服务失能，只能重启进程。
+#
+# 唯一能从外部打断它的办法：对 USB 设备下发一次 USBDEVFS_RESET，让那次传输
+# 失败。实测调用会在 **0.21s** 内以 `-7 I/O problem` 返回（-7 已在 FATAL_CODES
+# 里，因此会顺着既有的掉线逻辑重连），随后第一次 init 就成功，立刻能继续拍。
+# 见 docs/hardware-findings.md 3.20。
+USBDEVFS_RESET = ord("U") << 8 | 20
+
+# 一次调用超出自己的预算这么久还没回来，就认定它卡在驱动里了，动手复位。
+# 给足余量：连接后第一张实测要 20s，正常的慢操作不该被误伤。
+WEDGE_GRACE = 15.0
+
+# 同一次卡死最多复位这么多次。救不回来就不再折腾，退回"卡死"状态让人来处理
+WEDGE_MAX_TRIES = 3
 
 
 class CameraBusy(Exception):
@@ -82,6 +106,9 @@ class _Job:
     done: threading.Event = field(compare=False, default_factory=threading.Event)
     result: Any = field(compare=False, default=None)
     error: BaseException | None = field(compare=False, default=None)
+    # 调用方愿意等多久。看门狗据此判断"这次调用是不是已经不正常了"，
+    # 所以必须是作业自己的预算，不能用一个全局常量——首张 60s、稳态 8s
+    budget: float = field(compare=False, default=30.0)
 
 
 # 优先级：数字小者先执行。预览帧最低，避免拖慢交互操作
@@ -108,9 +135,21 @@ class CameraWorker:
         # 连续超时计数与"线程已卡死"标记，见 submit() 里的说明
         self._timeouts = 0
         self._stuck = False
+        # 相机的 USB 端口路径（形如 'usb:001,008'），连上时记下来。卡死自救要靠
+        # 它算出设备节点，而那时相机线程正卡着，不能再去问 libgphoto2 要
+        self._port_path: str | None = None
+        # 相机线程当前正在做的事：(名称, 开始时刻, 预算秒)。None 表示空闲。
+        # 由相机线程写、看门狗线程读；单次赋值是原子的，不额外加锁
+        self._inflight: tuple[str, float, float] | None = None
+        self._wedge_tries = 0
+        self._watchdog: threading.Thread | None = None
         # 相机是否已连上。submit 用它做快速失败：断开期间主循环在重连退避里，
         # 根本不会去消费队列，投进去的作业只能干等到超时
         self._connected = threading.Event()
+        # force_reconnect 的握手：调用方置位，相机线程看到就拆掉会话；
+        # 计数器每成功连上一次 +1，调用方靠它区分"新会话"与"还没断的旧会话"
+        self._reconnect_req = False
+        self._conn_gen = 0
 
         # 对外可读的状态快照
         self.state: dict[str, Any] = {
@@ -140,12 +179,97 @@ class CameraWorker:
         self._thread = threading.Thread(
             target=self._run, name="camera-worker", daemon=True)
         self._thread.start()
+        # 看门狗必须是**独立线程**：它要救的正是相机线程，跟它同线程就一起卡死了
+        self._watchdog = threading.Thread(
+            target=self._watchdog_loop, name="camera-watchdog", daemon=True)
+        self._watchdog.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._q.put(None)
         if self._thread:
             self._thread.join(timeout=10)
+        if self._watchdog:
+            self._watchdog.join(timeout=5)
+
+    # ---------- 卡死自救 ----------
+
+    @contextmanager
+    def _activity(self, name: str, budget: float):
+        """标记"相机线程正在做一次可能阻塞的驱动调用"，供看门狗判断。"""
+        self._inflight = (name, time.monotonic(), budget)
+        try:
+            yield
+        finally:
+            self._inflight = None
+
+    def _usb_node(self) -> str | None:
+        """把 'usb:001,008' 换成 /dev/bus/usb/001/008。"""
+        p = self._port_path
+        if not p or not p.startswith("usb:"):
+            return None
+        try:
+            bus, dev = p[4:].split(",")
+            return f"/dev/bus/usb/{int(bus):03d}/{int(dev):03d}"
+        except ValueError:
+            return None
+
+    def _break_wedge(self) -> bool:
+        """对相机下发 USB 复位，把卡在驱动里的那次调用逼出来。"""
+        node = self._usb_node()
+        if node is None:
+            log.error("拿不到相机的 USB 节点（port=%s），无法自救，只能重启进程",
+                      self._port_path)
+            return False
+        try:
+            fd = os.open(node, os.O_WRONLY)
+        except OSError as e:
+            # 节点属主是 root:plugdev，跑服务的用户要在 plugdev 组里
+            log.error("打不开 %s（当前用户需在 plugdev 组）: %s", node, e)
+            return False
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+            log.warning("已对 %s 下发 USB 复位，等待驱动把错误抛回相机线程", node)
+            return True
+        except OSError as e:
+            log.error("USB 复位失败: %s", e)
+            return False
+        finally:
+            os.close(fd)
+
+    def _watchdog_loop(self) -> None:
+        """盯着相机线程，发现它卡在驱动里就复位 USB 打断。
+
+        判据是"这次调用已经超出它自己的预算 + WEDGE_GRACE"，而不是固定时长——
+        首张要 60s、稳态只要 8s，用一个数会么误伤要么救得太晚。
+        """
+        # 重试计数按"哪一次调用"记，不按时间片记：复位后要等 10s 看效果，若这
+        # 期间调用解开、新的调用又开始，只看空闲窗口会漏掉归零，下一次真卡死时
+        # 就只剩不到 MAX_TRIES 次机会了。用 started 时刻区分是不是同一次调用。
+        acted_on: float | None = None
+        while not self._stop.wait(1.0):
+            cur = self._inflight
+            if cur is None:
+                acted_on = None
+                self._wedge_tries = 0
+                continue
+            name, started, budget = cur
+            if started != acted_on:
+                acted_on = started
+                self._wedge_tries = 0
+            waited = time.monotonic() - started
+            if waited < budget + WEDGE_GRACE:
+                continue
+            if self._wedge_tries >= WEDGE_MAX_TRIES:
+                continue
+            self._wedge_tries += 1
+            log.error("「%s」已在驱动里卡了 %.0fs（预算 %.0fs），"
+                      "第 %d/%d 次尝试用 USB 复位打断它",
+                      name, waited, budget, self._wedge_tries, WEDGE_MAX_TRIES)
+            if self._break_wedge():
+                # 复位后驱动要一小会儿才把 -7 抛回相机线程（实测 0.21s）。
+                # 等一等再判断，别在同一次卡死上连着轰
+                self._stop.wait(10.0)
 
     # ---------- 对外接口 ----------
 
@@ -167,7 +291,7 @@ class CameraWorker:
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
-        job = _Job(priority=priority, seq=seq, fn=fn)
+        job = _Job(priority=priority, seq=seq, fn=fn, budget=timeout)
         self._q.put(job)
         if not job.done.wait(timeout):
             # 超时**不代表**那次调用已经结束。libgphoto2 内部没有超时，卡住的
@@ -176,22 +300,29 @@ class CameraWorker:
             #
             # 后果是级联的：相机线程被独占 -> 队列不再被消费 -> 之后每个作业都
             # 只能等到自己超时。实测踩到过（cam.capture() 在机身缓冲满时永不
-            # 返回），表现是所有操作都报"相机操作超时"，只能重启服务。
+            # 返回；trigger_capture 在机身一直报"忙"时同样永不返回），表现是所有
+            # 操作都报"相机操作超时"。
             #
-            # 真正的修复是不去调用会永久阻塞的 API（见 capture.capture_fast 用
-            # trigger_capture 取代 capture）。这里只负责让症状可诊断：连续超时
-            # 就把状态改成明确的"线程卡死"，而不是让人对着一堆通用超时猜原因。
+            # 现在有看门狗兜底：它会复位 USB 把卡住的调用打断，随后自动重连
+            # （见 _watchdog_loop）。这里仍保留"卡死"标记——复位也救不回来时
+            # 得有个明确状态，而不是让人对着一堆通用超时猜原因。
             self._timeouts += 1
             if self._timeouts >= self.STUCK_AFTER:
                 self._stuck = True
                 self._set_state(
-                    error="相机线程卡死（某次操作在驱动内部无法返回），需重启服务")
+                    error="相机线程卡死（某次操作在驱动内部无法返回），正在尝试自动恢复")
                 log.error("连续 %d 次超时，相机线程很可能已卡死在驱动调用里；"
-                          "Python 无法中断它，需重启进程", self._timeouts)
+                          "Python 无法中断它，看门狗将尝试复位 USB", self._timeouts)
             raise TimeoutError("相机操作超时")
         if job.error:
             raise job.error
-        self._timeouts = 0          # 有作业正常返回，说明线程还活着
+        # 有作业正常返回，说明线程还活着。卡死标记也一并解除——否则自愈之后
+        # 状态还挂着"已卡死"，延时任务会照着它把自己判死
+        self._timeouts = 0
+        if self._stuck:
+            self._stuck = False
+            self._set_state(error=None)
+            log.warning("相机线程已恢复正常")
         return job.result
 
     def snapshot(self) -> dict[str, Any]:
@@ -199,6 +330,31 @@ class CameraWorker:
             s = dict(self.state)
         s["stuck"] = self._stuck
         return s
+
+    def force_reconnect(self, timeout: float = 60.0) -> bool:
+        """把相机会话整个拆掉重建（exit + init），返回是否重新连上。
+
+        机身会陷入一种"半死"状态：会话还在，`get_config`、`wait_for_event` 全
+        正常，唯独每次 `trigger_capture` 都回 -1，一张也不接。USB 复位之后尤其
+        如此——复位把设备侧的 PTP 会话作废了，而我们手上的 handle 对此一无所知，
+        于是没有任何一次调用报致命错误，掉线逻辑永远不会被触发。实测这样跑了
+        80 秒连丢 46 张、中途排空 3 次事件全无效，taken 一张没涨。
+        排空事件治不了它（那治的是 -110 那种"上次 I/O 没取走"），实测唯一有效
+        的是重建会话：exit 之后第一次 init 就成功，紧接着立刻能拍。见 3.20。
+        """
+        def job(cam: gp.Camera) -> None:
+            # 这里只打标记。真正的 exit 必须等作业返回后由相机线程自己做——
+            # 在作业里 exit 掉，_exec 手上的 cam 就成了野指针
+            self._reconnect_req = True
+
+        gen = self._conn_gen
+        self.submit(job, timeout=10.0)
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and not self._stop.is_set():
+            if self._conn_gen != gen and self._connected.is_set():
+                return True
+            self._stop.wait(0.5)
+        return False
 
     def _set_state(self, **kw: Any) -> None:
         with self._state_lock:
@@ -243,16 +399,25 @@ class CameraWorker:
         self._disconnect()
 
     def _connect(self) -> bool:
+        cam = None
         try:
             cam = gp.Camera()
             cam.init()
             model = cam.get_abilities().model
+            # 端口路径要趁现在记下来：卡死时相机线程正堵着，那会儿再去问
+            # libgphoto2 只会跟着一起卡住
+            try:
+                self._port_path = cam.get_port_info().get_path()
+            except Exception:       # noqa: BLE001
+                self._port_path = None
+                log.warning("读不到相机端口路径，卡死时将无法自动复位 USB")
             self._camera = cam
             self._lv_active = False
+            self._conn_gen += 1
             self._connected.set()
             self._set_state(connected=True, model=model, error=None,
                             lv_active=False)
-            log.info("相机已连接: %s", model)
+            log.info("相机已连接: %s (%s)", model, self._port_path)
             return True
         except gp.GPhoto2Error as e:
             msg = str(e)
@@ -261,7 +426,8 @@ class CameraWorker:
             self._connected.clear()
             self._set_state(connected=False, error=msg)
             try:
-                cam.exit()
+                if cam is not None:
+                    cam.exit()
             except Exception:
                 pass
             return False
@@ -306,6 +472,12 @@ class CameraWorker:
 
             if job is not None:
                 self._exec(job)
+                if self._reconnect_req:
+                    # 作业已经返回，现在拆会话是安全的。退出 _pump 让 _run 重连
+                    self._reconnect_req = False
+                    log.warning("按请求重建相机会话")
+                    self._disconnect()
+                    return
                 if self._camera is None:      # 执行中掉线
                     return
                 continue
@@ -331,14 +503,22 @@ class CameraWorker:
 
     def _refresh_battery(self) -> None:
         try:
-            w = self._camera.get_config().get_child_by_name("batterylevel")
+            with self._activity("读电量", 15.0):
+                w = self._camera.get_config().get_child_by_name("batterylevel")
             self._set_state(battery=w.get_value())
         except gp.GPhoto2Error as e:
             log.debug("读电量失败: %s", e)
+            # 空闲时这是唯一还在碰相机的调用，掉线往往先由它撞上。不跟着走掉线
+            # 逻辑的话，会话已死却要等下一个用户操作才被发现
+            if e.code in FATAL_CODES:
+                log.error("读电量撞上致命错误 %s，将重连", e)
+                self._set_state(error=str(e))
+                self._disconnect()
 
     def _exec(self, job: _Job) -> None:
         try:
-            job.result = job.fn(self._camera)
+            with self._activity("相机作业", job.budget):
+                job.result = job.fn(self._camera)
         except gp.GPhoto2Error as e:
             job.error = e
             if e.code in FATAL_CODES:
@@ -352,10 +532,11 @@ class CameraWorker:
 
     def _grab_preview(self) -> bool:
         try:
-            cf = self._camera.capture_preview()
-            # CameraFile 必须存活到拷贝完成，否则读到已释放内存
-            data = bytes(cf.get_data_and_size())
-            del cf
+            with self._activity("预览取帧", 15.0):
+                cf = self._camera.capture_preview()
+                # CameraFile 必须存活到拷贝完成，否则读到已释放内存
+                data = bytes(cf.get_data_and_size())
+                del cf
             if not data.startswith(b"\xff\xd8"):
                 log.warning("预览帧不是合法 JPEG，丢弃")
                 return False
