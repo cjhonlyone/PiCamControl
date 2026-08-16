@@ -68,6 +68,13 @@ _caps_cache: dict[str, Any] | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # picam 自己的日志默认不会跟着 uvicorn 的 --log-level 走：uvicorn 只配置它
+    # 自己的 logger，root handler 没建起来，于是 log.info() 全部丢掉。排查卡死
+    # 时"排空了几个事件""撞上 -110 重试"这些关键线索一条都看不到，只剩 ERROR。
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(levelname)s [%(name)s] %(message)s")
     worker.start()
     watchdog = asyncio.create_task(_stall_watchdog())
     yield

@@ -22,6 +22,63 @@ log = logging.getLogger(__name__)
 # 只存相机 SD 卡（需求确定）。Internal RAM 会让文件不落卡
 CAPTURE_TARGET_CARD = "Memory card"
 
+# 拍摄路径的实测速率（D7200 + JPEG Fine + USB2.0）：
+#   cam.capture()          1.3s/张，且**缓冲满时会永久阻塞**（见下）
+#   trigger_capture + 事件  0.5s/张，缓冲满时返回 -1 而不是卡住
+# 0.8s 间隔实测 45 秒内触发 57 张、落盘 57 张，1:1 不丢；0.5s 间隔会触发 71 张
+# 只落盘 53 张（机身缓冲吃不消，多出来的被丢掉）。所以低于这个值不保证不丢。
+MIN_SAFE_INTERVAL = 0.8
+
+# 触发后等 FILE_ADDED 的上限。稳态下 0.5s 就来，给足余量应对写卡波动。
+TRIGGER_EVENT_TIMEOUT = 8.0
+
+# 连接后的第一张要 ~20s（docs/hardware-findings.md 3.11 记着，实测 20.3s），
+# 原因未完全查清。这段时间 trigger_capture 本身就不返回，所以第一张的超时必须
+# 给得比它宽——否则会误判成"线程卡死"（实测按 18s 设，第一张必然三连超时）。
+FIRST_SHOT_TIMEOUT = 60.0
+
+
+def drain_events_inline(cam: gp.Camera, max_s: float = 6.0) -> int:
+    """排空机身事件队列。已在相机线程内时用这个，别再 submit（会自锁）。"""
+    n = 0
+    end = time.monotonic() + max_s
+    while time.monotonic() < end:
+        ev_type, _ = cam.wait_for_event(300)
+        if ev_type == gp.GP_EVENT_TIMEOUT:
+            break
+        n += 1
+    return n
+
+
+def _trigger_and_wait(cam: gp.Camera, wait_s: float) -> dict[str, str] | None:
+    """按快门并等机身报出文件。返回 None 表示这张没成（缓冲满或没等到事件）。
+
+    **只能用这条路径拍照，不要用 `cam.capture()`。** `cam.capture()` 会在库内部
+    等到文件就绪才返回，机身缓冲满时它**永远不返回**——libgphoto2 里没有超时，
+    submit() 的超时只能让调用方放弃，管不了已经进到 C 库里的那次调用。于是整个
+    worker 线程被独占，服务全面失能，只能重启进程（实测两次：0.1s 间隔那次卡在
+    第 50 张，2s 间隔那次卡在第 225 张——**长间隔一样会中招，只是更晚**）。
+    `trigger_capture` 只是按下快门就返回，缓冲满时报 -1，是个能恢复的错误。
+    """
+    try:
+        cam.trigger_capture()
+    except gp.GPhoto2Error as e:
+        # -1 在这里就是"机身缓冲满了，这张不接"。不是会话故障，下一轮还能拍
+        if e.code == gp.GP_ERROR:
+            return None
+        raise
+
+    # 等机身报文件落盘。同一次触发可能先来若干别的事件，要一直读到 FILE_ADDED
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        remain_ms = max(1, int((deadline - time.monotonic()) * 1000))
+        ev_type, data = cam.wait_for_event(remain_ms)
+        if ev_type == gp.GP_EVENT_FILE_ADDED:
+            return {"folder": data.folder, "name": data.name}
+        if ev_type == gp.GP_EVENT_TIMEOUT:
+            break
+    return None
+
 
 def ensure_capture_target(worker: CameraWorker,
                           target: str = CAPTURE_TARGET_CARD) -> str:
@@ -70,21 +127,40 @@ def capture(worker: CameraWorker, *, resume_lv: bool | None = None,
 
     try:
         def job(cam: gp.Camera) -> dict[str, Any]:
-            path = cam.capture(gp.GP_CAPTURE_IMAGE)
-            # RAW+JPEG 时 capture() 只回 JPG，RAW 兄弟文件不出现在返回值里，
-            # 也不会补发 FILE_ADDED 事件。用 file_get_info 去卡上确认要 18.8s
-            # （会触发整目录扫描），所以改为顺手读一下 imagequality 推断——
-            # 它就在同一次 get_config 里，几乎免费。
+            info = _trigger_and_wait(cam, FIRST_SHOT_TIMEOUT)
+            if info is None:
+                # 单张拍摄里 -1/没等到事件不该直接失败：实测新会话的第一次
+                # trigger 常常返回 -1（机身还没进入可拍状态），紧接着再按就好。
+                # 连拍路径不重试，那边靠 dropped 计数表达，这边只有一张，
+                # 让用户对着"拍照失败"重按不如自己补一次。
+                #
+                # 重试只给稳态额度（8s），**不能再给一次 60s**：那样单个作业
+                # 最坏要 60+2+60=122s，超过了下面 submit 的等待上限，于是
+                # submit 先放弃、连续超时又被卡死检测误判成"线程卡死"——线程
+                # 其实好好的，只是还在等第二次事件（实测踩到，py-spy 显示栈
+                # 停在 wait_for_event 而不是驱动里）。60s 是留给"连接后第一张"
+                # 的，第一次触发既然已经花过这笔时间，第二次没有理由再要一遍。
+                drain_events_inline(cam, 2.0)
+                info = _trigger_and_wait(cam, TRIGGER_EVENT_TIMEOUT)
+            if info is None:
+                raise TimeoutError("按下快门后机身没报出文件，可能缓冲已满")
+            # RAW+JPEG 时触发事件只报 JPG，RAW 兄弟文件不出现在事件里，
+            # 也不会补发 FILE_ADDED。用 file_get_info 去卡上确认要 18.8s
+            # （会触发整目录扫描），所以改为顺手读一下 imagequality 推断。
             raw = False
             try:
                 q = cam.get_config().get_child_by_name("imagequality").get_value()
                 raw = "NEF" in str(q).upper()
             except gp.GPhoto2Error:
                 pass
-            return {"folder": path.folder, "name": path.name, "raw_pair": raw}
+            return {**info, "raw_pair": raw}
 
+        # 作业内部最坏耗时：首触发 60s + 排空 2s + 重试 8s，外加 get_config 等
+        # 杂项。submit 的上限必须**大于**它，否则调用方会在线程还在正常干活时
+        # 就判超时，连着几次就被卡死检测误判（实测踩过）。
+        budget = FIRST_SHOT_TIMEOUT + 2.0 + TRIGGER_EVENT_TIMEOUT + 30.0
         try:
-            info = worker.submit(job, timeout=90.0)
+            info = worker.submit(job, timeout=budget)
         except gp.GPhoto2Error as e:
             # -110：机身还惦记着上一次没取走的 I/O（多半是上一个连拍任务留下的），
             # 不排空就永远失败。排一次再试一遍，这条路径下值得多花这 4 秒。
@@ -93,7 +169,7 @@ def capture(worker: CameraWorker, *, resume_lv: bool | None = None,
                 raise
             log.info("拍照撞上 -110，排空事件后重试")
             drain_events(worker, max_s=4.0)
-            info = worker.submit(job, timeout=90.0)
+            info = worker.submit(job, timeout=budget)
 
         result: dict[str, Any] = {
             "path": f"{info['folder']}/{info['name']}",
@@ -119,20 +195,7 @@ def capture(worker: CameraWorker, *, resume_lv: bool | None = None,
                 log.warning("拍照后重开 LV 失败: %s", e)
 
 
-# 快速连拍路径能达到的稳态速率（实测，D7200 + JPEG Fine + USB2.0）：
-#   cam.capture()          1.3s/张，且**缓冲满时会永久阻塞**（见下）
-#   trigger_capture + 事件  0.5s/张，缓冲满时返回 -1 而不是卡住
-# 0.8s 间隔实测 45 秒内触发 57 张、落盘 57 张，1:1 不丢；0.5s 间隔会触发 71 张
-# 只落盘 53 张（机身缓冲吃不消，多出来的被丢掉）。所以低于这个值不保证不丢。
-MIN_SAFE_INTERVAL = 0.8
-
-# 触发后等 FILE_ADDED 的上限。稳态下 0.5s 就来，给足余量应对写卡波动。
-TRIGGER_EVENT_TIMEOUT = 8.0
-
-# 连接后的第一张要 ~20s（docs/hardware-findings.md 3.11 记着，实测 20.3s），
-# 原因未完全查清。这段时间 trigger_capture 本身就不返回，所以第一张的超时必须
-# 给得比它宽——否则会误判成"线程卡死"（实测按 18s 设，第一张必然三连超时）。
-FIRST_SHOT_TIMEOUT = 60.0
+# ---------- 连拍 ----------
 
 
 def drain_events(worker: CameraWorker, max_s: float = 6.0) -> int:
@@ -144,14 +207,7 @@ def drain_events(worker: CameraWorker, max_s: float = 6.0) -> int:
     开跑前排空一次就好了（实测排掉 4 个事件后连拍 8/8 成功）。
     """
     def job(cam: gp.Camera) -> int:
-        n = 0
-        end = time.monotonic() + max_s
-        while time.monotonic() < end:
-            ev_type, _ = cam.wait_for_event(300)
-            if ev_type == gp.GP_EVENT_TIMEOUT:
-                break
-            n += 1
-        return n
+        return drain_events_inline(cam, max_s)
 
     return worker.submit(job, timeout=max_s + 10.0)
 
@@ -162,42 +218,17 @@ def capture_fast(worker: CameraWorker, *, first: bool = False
 
     first=True 用于任务的第一张：连接后首张实测要 ~20s，超时要放宽，否则会被
     误判成线程卡死。
-    与 capture() 的两个关键区别，都是实测逼出来的：
 
-    1. **用 trigger_capture 而不是 capture**。`cam.capture()` 会在库内部等到
-       文件就绪才返回，机身缓冲满时它**永远不返回**——libgphoto2 里没有超时，
-       submit() 的超时只能让调用方放弃，管不了已经进到 C 库里的那次调用，于是
-       整个 worker 线程被独占，服务全面失能（实测踩到过，600 张 /0.1s 那次）。
-       `trigger_capture` 只是按下快门就返回，缓冲满时报 -1，是个能恢复的错误。
-    2. **不读 imagequality**。那次 get_config 实测要 0.5s，占了单张耗时的三分之一。
-       连拍前读一次就够了，画质不会在任务中途自己变。
-
+    与 capture() 的区别是**不读 imagequality**：那次 get_config 实测要 0.5s，
+    占了单张耗时的三分之一。连拍前读一次就够了，画质不会在任务中途自己变。
     实测 1.3s/张 -> 0.5s/张。
     """
+    wait_s = FIRST_SHOT_TIMEOUT if first else TRIGGER_EVENT_TIMEOUT
+
     def job(cam: gp.Camera) -> dict[str, Any] | None:
-        try:
-            cam.trigger_capture()
-        except gp.GPhoto2Error as e:
-            # -1 在这里就是"机身缓冲满了，这张不接"。不是会话故障，下一轮还能拍
-            if e.code == gp.GP_ERROR:
-                return None
-            raise
+        return _trigger_and_wait(cam, wait_s)
 
-        # 等机身报文件落盘。同一次触发可能先来若干别的事件，要一直读到 FILE_ADDED
-        wait_s = FIRST_SHOT_TIMEOUT if first else TRIGGER_EVENT_TIMEOUT
-        deadline = time.monotonic() + wait_s
-        while time.monotonic() < deadline:
-            remain_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            ev_type, data = cam.wait_for_event(remain_ms)
-            if ev_type == gp.GP_EVENT_FILE_ADDED:
-                return {"folder": data.folder, "name": data.name}
-            if ev_type == gp.GP_EVENT_TIMEOUT:
-                break
-        return None
-
-    info = worker.submit(
-        job,
-        timeout=(FIRST_SHOT_TIMEOUT if first else TRIGGER_EVENT_TIMEOUT) + 20.0)
+    info = worker.submit(job, timeout=wait_s + 20.0)
     if info is None:
         return None
     return {
@@ -361,14 +392,9 @@ class Timelapse:
         except Exception as e:      # noqa: BLE001
             log.warning("读画质失败，按纯 JPEG 处理: %s", e)
 
-        # 间隔够长就用稳妥路径（每张确认文件、可取缩略图）；追求速度时才用
-        # trigger 路径。分界取 2s：慢速任务没必要为了省 0.8s 放弃确认性。
-        fast = cfg.interval < 2.0
-        if fast:
-            log.info("间隔 %.2fs < 2s，启用快速连拍路径", cfg.interval)
-        # 无论走哪条路径都要先排空。残留事件让机身停在"上一次 I/O 没完"的状态，
-        # cam.capture() 同样会因此报 -110（实测：间隔 2.0s 的任务走慢速路径，
-        # 第 1 张连续失败 20 次全是 -110，因为排空只做在了快速路径里）。
+        # 所有间隔都走同一条拍摄路径。原先按 2s 分成快/慢两路，慢路用
+        # cam.capture()，结果同一个坑要修两遍——修了快路，慢路照样在第 225 张
+        # 卡死在驱动里（见 docs 3.16）。路径只留一条就没有"漏改一边"的余地。
         try:
             n = drain_events(self._worker)
             if n:
@@ -400,19 +426,16 @@ class Timelapse:
             seq = s.taken + 1
             shot = Shot(seq=seq, at=datetime.now().isoformat(timespec="seconds"))
             try:
-                if fast:
-                    r = capture_fast(self._worker, first=(s.taken == 0))
-                    if r is None:
-                        # 机身缓冲满，这一张没拍成。不算错误——它会自己缓过来，
-                        # 记个数让用户知道设的间隔超出机身能力了
-                        s.dropped += 1
-                        s.last_error = (f"机身跟不上，已丢 {s.dropped} 张"
-                                        f"（间隔 {cfg.interval:.1f}s 偏短）")
-                        next_at += cfg.interval
-                        continue
-                    r["raw_pair"] = raw_pair
-                else:
-                    r = capture(self._worker, resume_lv=False, thumbnail=False)
+                r = capture_fast(self._worker, first=(s.taken == 0))
+                if r is None:
+                    # 机身缓冲满，这一张没拍成。不算错误——它会自己缓过来，
+                    # 记个数让用户知道设的间隔超出机身能力了
+                    s.dropped += 1
+                    s.last_error = (f"机身跟不上，已丢 {s.dropped} 张"
+                                    f"（间隔 {cfg.interval:.1f}s 偏短）")
+                    next_at += cfg.interval
+                    continue
+                r["raw_pair"] = raw_pair
                 shot.path = r["path"]
                 s.taken = seq
                 s.last_error = None
