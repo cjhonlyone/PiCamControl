@@ -92,6 +92,10 @@ PRIO_PREVIEW = 10
 class CameraWorker:
     """独占相机的工作线程。"""
 
+    # 连续这么多次超时就认为相机线程卡死了。单次超时可能只是某个操作真的慢
+    # （连接后第一张实测要 20s），连着几次全超时才说明线程根本没在消费队列。
+    STUCK_AFTER = 3
+
     def __init__(self) -> None:
         self._q: queue.PriorityQueue[_Job | None] = queue.PriorityQueue()
         self._seq = 0
@@ -101,6 +105,9 @@ class CameraWorker:
 
         self._camera: gp.Camera | None = None
         self._lv_active = False
+        # 连续超时计数与"线程已卡死"标记，见 submit() 里的说明
+        self._timeouts = 0
+        self._stuck = False
         # 相机是否已连上。submit 用它做快速失败：断开期间主循环在重连退避里，
         # 根本不会去消费队列，投进去的作业只能干等到超时
         self._connected = threading.Event()
@@ -163,14 +170,35 @@ class CameraWorker:
         job = _Job(priority=priority, seq=seq, fn=fn)
         self._q.put(job)
         if not job.done.wait(timeout):
+            # 超时**不代表**那次调用已经结束。libgphoto2 内部没有超时，卡住的
+            # 调用还占着相机线程；而 Python 无法中断一个阻塞在 C 调用里的线程，
+            # 所以这里没法"取消"它，只能如实记录状态。
+            #
+            # 后果是级联的：相机线程被独占 -> 队列不再被消费 -> 之后每个作业都
+            # 只能等到自己超时。实测踩到过（cam.capture() 在机身缓冲满时永不
+            # 返回），表现是所有操作都报"相机操作超时"，只能重启服务。
+            #
+            # 真正的修复是不去调用会永久阻塞的 API（见 capture.capture_fast 用
+            # trigger_capture 取代 capture）。这里只负责让症状可诊断：连续超时
+            # 就把状态改成明确的"线程卡死"，而不是让人对着一堆通用超时猜原因。
+            self._timeouts += 1
+            if self._timeouts >= self.STUCK_AFTER:
+                self._stuck = True
+                self._set_state(
+                    error="相机线程卡死（某次操作在驱动内部无法返回），需重启服务")
+                log.error("连续 %d 次超时，相机线程很可能已卡死在驱动调用里；"
+                          "Python 无法中断它，需重启进程", self._timeouts)
             raise TimeoutError("相机操作超时")
         if job.error:
             raise job.error
+        self._timeouts = 0          # 有作业正常返回，说明线程还活着
         return job.result
 
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
-            return dict(self.state)
+            s = dict(self.state)
+        s["stuck"] = self._stuck
+        return s
 
     def _set_state(self, **kw: Any) -> None:
         with self._state_lock:

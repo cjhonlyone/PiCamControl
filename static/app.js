@@ -486,6 +486,8 @@ function renderTimelapse(t) {
   let html = `<div class="tl-bar"><span style="width:${pct}%"></span></div>`;
   html += `已拍 <b>${t.taken}</b>`;
   if (t.planned) html += ` / ${t.planned}`;
+  // 丢帧数只在真丢了的时候出现，正常任务不该看到这一项
+  if (t.dropped) html += ` · 丢 <b>${t.dropped}</b>`;
   if (t.running && t.next_in != null) {
     html += t.paused ? ' · <b>已暂停</b>' : ` · 下一张 <b>${t.next_in}s</b>`;
   }
