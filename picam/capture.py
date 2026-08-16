@@ -83,7 +83,18 @@ def capture(worker: CameraWorker, *, resume_lv: bool | None = None,
                 pass
             return {"folder": path.folder, "name": path.name, "raw_pair": raw}
 
-        info = worker.submit(job, timeout=90.0)
+        try:
+            info = worker.submit(job, timeout=90.0)
+        except gp.GPhoto2Error as e:
+            # -110：机身还惦记着上一次没取走的 I/O（多半是上一个连拍任务留下的），
+            # 不排空就永远失败。排一次再试一遍，这条路径下值得多花这 4 秒。
+            # 常量名叫 CAMERA_BUSY，但机身给的文字是 "I/O in progress"。
+            if e.code != gp.GP_ERROR_CAMERA_BUSY:
+                raise
+            log.info("拍照撞上 -110，排空事件后重试")
+            drain_events(worker, max_s=4.0)
+            info = worker.submit(job, timeout=90.0)
+
         result: dict[str, Any] = {
             "path": f"{info['folder']}/{info['name']}",
             "folder": info["folder"],
@@ -355,13 +366,15 @@ class Timelapse:
         fast = cfg.interval < 2.0
         if fast:
             log.info("间隔 %.2fs < 2s，启用快速连拍路径", cfg.interval)
-            # 上次任务留下的未取事件会让机身一直报 -110/-1 且不自愈，先排空
-            try:
-                n = drain_events(self._worker)
-                if n:
-                    log.info("排空了 %d 个陈旧事件", n)
-            except Exception as e:      # noqa: BLE001
-                log.warning("排空事件失败: %s", e)
+        # 无论走哪条路径都要先排空。残留事件让机身停在"上一次 I/O 没完"的状态，
+        # cam.capture() 同样会因此报 -110（实测：间隔 2.0s 的任务走慢速路径，
+        # 第 1 张连续失败 20 次全是 -110，因为排空只做在了快速路径里）。
+        try:
+            n = drain_events(self._worker)
+            if n:
+                log.info("排空了 %d 个陈旧事件", n)
+        except Exception as e:      # noqa: BLE001
+            log.warning("排空事件失败: %s", e)
 
         next_at = time.monotonic()
         s.next_at = next_at
@@ -420,6 +433,15 @@ class Timelapse:
                     log.error("相机线程卡死，终止延时任务")
                     s.shots.append(shot)
                     break
+                # -110 表示机身还惦记着上一次没取走的 I/O，且**不会自愈**——
+                # 干等着重试可以失败到天荒地老（实测连续 20 次全是 -110）。
+                # 唯一的解法是把事件排空，所以撞上就立刻排一次再继续。
+                if isinstance(e, gp.GPhoto2Error) and e.code == gp.GP_ERROR_CAMERA_BUSY:
+                    try:
+                        n = drain_events(self._worker, max_s=4.0)
+                        log.info("撞上 -110，排空 %d 个事件后重试", n)
+                    except Exception:       # noqa: BLE001
+                        pass
                 # 相机可能正在重连，等一拍再继续，不放弃整个任务
                 self._stop.wait(2.0)
 
@@ -438,13 +460,12 @@ class Timelapse:
         s.running = False
         s.paused = False
         s.next_at = None
-        # 快速路径下可能还有触发了没取走的事件。留着会让下一次拍照报 -110，
-        # 所以收尾时排空一次（无论是正常跑完还是被 abort）。
-        if fast:
-            try:
-                drain_events(self._worker, max_s=4.0)
-            except Exception:       # noqa: BLE001
-                pass
+        # 可能还有触发了没取走的事件。留着会让下一次拍照报 -110（无论下次走哪条
+        # 路径），所以收尾时排空一次——正常跑完与被 abort 都要做。
+        try:
+            drain_events(self._worker, max_s=4.0)
+        except Exception:       # noqa: BLE001
+            pass
         if lv_was and not self._stop.is_set():
             try:
                 ops.start_liveview(self._worker)
